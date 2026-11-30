@@ -474,7 +474,7 @@ export function startHealthAndAdminServer({
       server.removeListener("error", reject);
       const addr = server.address();
       const boundPort = typeof addr === "object" && addr ? addr.port : port;
-      console.log(`[HealthServer] Escutando em http://${host}:${boundPort} (/healthz, /readyz, /api/admin/notify, /api/sommelier/result)`);
+      console.log(`[HealthServer] Escutando em http://${host}:${boundPort} (/healthz, /readyz, /api/admin/notify)`);
       resolve({
         server,
         port: boundPort,
