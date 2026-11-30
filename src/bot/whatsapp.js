@@ -8,6 +8,7 @@ import { createBaileysLogger } from "./baileysLogger.js";
 import path from "node:path";
 import qrcode from "qrcode-terminal";
 import { BOT_CONFIG } from "../config.js";
+import { clearPendingQr, setPendingQr } from "../services/qrState.js";
 import {
   detectStoreFromText,
   extractCoupons,
@@ -274,8 +275,15 @@ export async function initWhatsappBot({
       const { connection, qr, lastDisconnect } = update;
 
       if (qr && !state.creds.me?.id) {
-        console.log("Escaneie o QR code com seu WhatsApp:");
+        setPendingQr(qr);
+        console.log(
+          `Escaneie o QR code com seu WhatsApp (ou abra http://<host>:${BOT_CONFIG.healthPort}/qr):`,
+        );
         qrcode.generate(qr, { small: true });
+      }
+
+      if (connection === "open" || connection === "close") {
+        clearPendingQr();
       }
 
       if (connection === "open") {
