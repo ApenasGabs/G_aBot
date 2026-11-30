@@ -276,7 +276,7 @@ export async function initWhatsappBot({
 
       if (qr && !state.creds.me?.id) {
         setPendingQr(qr);
-        console.log(
+        connLog(
           `Escaneie o QR code com seu WhatsApp (ou abra http://<host>:${BOT_CONFIG.healthPort}/qr):`,
         );
         qrcode.generate(qr, { small: true });
