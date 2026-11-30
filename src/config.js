@@ -81,6 +81,18 @@ export const BOT_CONFIG = {
   webhookSecret: (process.env.GABOT_WEBHOOK_SECRET || "").trim(),
 };
 
+export const SOMMELIER_CONFIG = {
+  enabled: process.env.SOMMELIER_ENABLED !== "false" && Boolean(process.env.SOMMELIER_API_URL),
+  apiUrl: (process.env.SOMMELIER_API_URL || "").trim(),
+  apiToken: (process.env.SOMMELIER_API_TOKEN || "").trim(),
+  webhookSecret: (process.env.SOMMELIER_WEBHOOK_SECRET || "").trim(),
+  callbackUrl: (process.env.SOMMELIER_CALLBACK_URL || "").trim(),
+  groupId: (process.env.SOMMELIER_GROUP_ID || "").trim(),
+  groupName: process.env.SOMMELIER_GROUP_NAME || "Sommelier de ferramentas",
+  rateLimitMax: parseInt(process.env.SOMMELIER_RATE_LIMIT_MAX || "5", 10),
+  rateLimitWindowMs: parseInt(process.env.SOMMELIER_RATE_LIMIT_WINDOW_MIN || "10", 10) * 60 * 1000,
+};
+
 export const BACKUP_CONFIG = {
   intervalMs: 24 * 60 * 60 * 1000,
   maxFiles: 30,

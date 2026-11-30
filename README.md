@@ -339,3 +339,15 @@ Compatibilidade ativa com atalhos e comandos antigos:
 ## Licenca
 
 MIT
+
+## 🍷 Sommelier de ferramentas
+
+Integração com o [tool-sommelier](https://github.com/ApenasGabs/tool-sommelier): qualquer participante do grupo
+**"Sommelier de ferramentas"** envia um link de Reels, GitHub, npm ou PyPI e o bot responde, citando a mensagem,
+com o veredito (🟢 vale testar / 🟡 com ressalvas / 🔴 hype ou abandonado) e o encaixe nos projetos.
+
+- O bot só repassa os links (máx. 3 por mensagem, limite por pessoa) para `POST /evaluations` do tool-sommelier.
+- O resultado chega no webhook `POST /api/sommelier/result` (porta de saúde), validado por assinatura HMAC
+  (`X-Sommelier-Signature`) e por um ticket que o próprio bot assina com `chatId|messageId`.
+- Mensagens do grupo não entram no fluxo de ofertas/cupons.
+- Configuração: variáveis `SOMMELIER_*` no `.env.example`. O bot precisa estar no grupo.
