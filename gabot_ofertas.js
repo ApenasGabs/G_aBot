@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { mkdir } from "node:fs/promises";
 import { initWhatsappBot } from "./src/bot/whatsapp.js";
-import { BACKUP_CONFIG, BOT_CONFIG, PATHS, SUPABASE_CONFIG } from "./src/config.js";
+import { BACKUP_CONFIG, BOT_CONFIG, PATHS, SOMMELIER_CONFIG, SUPABASE_CONFIG } from "./src/config.js";
 import { createRepo } from "./src/db/repo.js";
 import { setupDatabase } from "./src/db/schema.js";
 import { getAIConfig, isAIEnabled } from "./src/services/aiCouponParser.js";
@@ -129,6 +129,13 @@ async function main() {
         }
         return wppClient.sendDirectMessage(to, text);
       },
+      sendSommelierResult: async (chatId, text, quoted) => {
+        if (!wppClient?.sendGroupReply) {
+          return { ok: false, error: "Bot WhatsApp ainda inicializando." };
+        }
+        return wppClient.sendGroupReply(chatId, text, quoted);
+      },
+      sommelierConfig: SOMMELIER_CONFIG,
       supabaseConfigured: Boolean(SUPABASE_CONFIG.url && SUPABASE_CONFIG.key),
     });
   }

@@ -7,8 +7,9 @@ import { useSqliteAuthState } from "./sqliteAuthState.js";
 import { createBaileysLogger } from "./baileysLogger.js";
 import path from "node:path";
 import qrcode from "qrcode-terminal";
-import { BOT_CONFIG } from "../config.js";
+import { BOT_CONFIG, SOMMELIER_CONFIG } from "../config.js";
 import { clearPendingQr, setPendingQr } from "../services/qrState.js";
+import { createRateLimiter, handleSommelierMessage, isSommelierGroup } from "../services/sommelier.js";
 import {
   detectStoreFromText,
   extractCoupons,
@@ -214,6 +215,10 @@ export async function initWhatsappBot({
   logsUsersDir,
 }) {
   let client = null;
+  const sommelierLimiter = createRateLimiter({
+    max: SOMMELIER_CONFIG.rateLimitMax,
+    windowMs: SOMMELIER_CONFIG.rateLimitWindowMs,
+  });
   let ready = false;
   let loggedOut = false;
   let reconnectAttempt = 0;
@@ -574,6 +579,21 @@ export async function initWhatsappBot({
             text,
           });
 
+          // Grupo "Sommelier de ferramentas": repassa links ao tool-sommelier e nao entra no fluxo de ofertas
+          if (isGroup && isSommelierGroup({ chatId, groupName }, SOMMELIER_CONFIG)) {
+            const quotedMsg = msg;
+            void handleSommelierMessage({
+              chatId,
+              messageId: msg.key.id,
+              authorId,
+              text,
+              reply: (replyText) => client.sendMessage(chatId, { text: replyText }, { quoted: quotedMsg }),
+              config: SOMMELIER_CONFIG,
+              limiter: sommelierLimiter,
+            }).catch((err) => console.warn("[Sommelier] Falha ao tratar mensagem:", err?.message || err));
+            continue;
+          }
+
           // Processa comandos admin se for o grupo admin configurado
           if (BOT_CONFIG.adminGroupId && chatId === BOT_CONFIG.adminGroupId) {
             const textLower = text.toLowerCase().trim();
@@ -825,6 +845,21 @@ export async function initWhatsappBot({
       }
       await client.sendMessage(BOT_CONFIG.adminGroupId, { text });
       return { ok: true };
+    },
+    sendGroupReply: async (jid, text, quoted = null) => {
+      if (!client || !ready) {
+        return { ok: false, error: "Sessao WhatsApp reconectando ou offline." };
+      }
+      const options = quoted?.messageId
+        ? {
+            quoted: {
+              key: { remoteJid: jid, id: quoted.messageId, participant: quoted.participant || undefined, fromMe: false },
+              message: { conversation: quoted.text || "" },
+            },
+          }
+        : undefined;
+      await client.sendMessage(jid, { text }, options);
+      return { ok: true, to: jid };
     },
     sendDirectMessage: async (targetJid, text) => {
       if (!client || !ready) {

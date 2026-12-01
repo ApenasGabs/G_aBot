@@ -1,3 +1,4 @@
+import { buildResultText, verifySommelierSignature, verifyTicket } from "./sommelier.js";
 import crypto from "node:crypto";
 import http from "node:http";
 import { renderQrPng } from "./qrState.js";
@@ -101,7 +102,7 @@ export function formatAdminNotificationPayload(payload) {
   };
 }
 
-function readJsonBody(req) {
+function readRawBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -119,18 +120,25 @@ function readJsonBody(req) {
     });
 
     req.on("end", () => {
-      try {
-        const raw = Buffer.concat(chunks).toString("utf8");
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch {
-        const err = new Error("Corpo da requisicao nao e um JSON valido.");
-        err.statusCode = 400;
-        reject(err);
-      }
+      resolve(Buffer.concat(chunks).toString("utf8"));
     });
 
     req.on("error", reject);
   });
+}
+
+function parseJsonBody(raw) {
+  try {
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    const err = new Error("Corpo da requisicao nao e um JSON valido.");
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+async function readJsonBody(req) {
+  return parseJsonBody(await readRawBody(req));
 }
 
 function sendJson(res, statusCode, body) {
@@ -255,6 +263,8 @@ export function startHealthAndAdminServer({
   }),
   sendAdminMessage = async () => ({ ok: false, error: "not_initialized" }),
   sendDirectMessage = async () => ({ ok: false, error: "not_initialized" }),
+  sendSommelierResult = async () => ({ ok: false, error: "not_initialized" }),
+  sommelierConfig = null,
   getQrState = () => ({ qr: null, updatedAt: null }),
   supabaseConfigured = false,
 } = {}) {
@@ -508,6 +518,53 @@ export function startHealthAndAdminServer({
           ok: false,
           error: err instanceof Error ? err.message : String(err),
         });
+      }
+    }
+
+    if (req.method === "POST" && pathname === "/api/sommelier/result") {
+      const secret = sommelierConfig?.webhookSecret || "";
+      if (!secret) {
+        return sendJson(res, 503, { ok: false, error: "SOMMELIER_WEBHOOK_SECRET nao configurado." });
+      }
+
+      let raw;
+      try {
+        raw = await readRawBody(req);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+
+      if (!verifySommelierSignature(raw, String(req.headers["x-sommelier-signature"] || ""), secret)) {
+        return sendJson(res, 401, { ok: false, error: "Assinatura invalida." });
+      }
+
+      let payload;
+      try {
+        payload = parseJsonBody(raw);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+
+      const meta = payload?.metadata && typeof payload.metadata === "object" ? payload.metadata : {};
+      const chatId = String(meta.chatId || "");
+      const messageId = String(meta.messageId || "");
+      const groupAllowed = chatId.endsWith("@g.us") && (!sommelierConfig.groupId || chatId === sommelierConfig.groupId);
+      if (!groupAllowed || !verifyTicket(chatId, messageId, meta.ticket, secret)) {
+        return sendJson(res, 403, { ok: false, error: "Destino nao autorizado." });
+      }
+
+      try {
+        const result = await sendSommelierResult(chatId, buildResultText(payload), {
+          messageId,
+          participant: typeof meta.requester === "string" ? meta.requester : undefined,
+          text: typeof meta.quotedText === "string" ? meta.quotedText : "",
+        });
+        if (!result || result.ok === false) {
+          return sendJson(res, 503, { ok: false, error: result?.error || "Cliente WhatsApp indisponivel." });
+        }
+        return sendJson(res, 200, { ok: true, delivered: true });
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     }
 
