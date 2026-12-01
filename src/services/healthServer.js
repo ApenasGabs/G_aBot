@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import { renderQrPng } from "./qrState.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const APP_VERSION = "0.3.3";
@@ -142,6 +143,70 @@ function sendJson(res, statusCode, body) {
   res.end(json);
 }
 
+const escapeHtml = (value) =>
+  String(value).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[ch]);
+
+const sendHtml = (res, statusCode, html) => {
+  res.writeHead(statusCode, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(html),
+  });
+  res.end(html);
+};
+
+const extractRequestToken = (req, url) => {
+  const authHeader = String(req.headers.authorization || "");
+  if (authHeader.startsWith("Bearer ")) return authHeader.slice(7).trim();
+  return url.searchParams.get("token") || "";
+};
+
+/**
+ * Monta a pagina HTML de pareamento (auto-refresh a cada 5s).
+ *
+ * @param {{ qr: string | null, updatedAt: string | null }} qrState
+ * @param {{ connected?: boolean }} wpp
+ * @param {string} token
+ * @returns {string}
+ */
+export const buildQrPage = (qrState, wpp, token) => {
+  const tokenQuery = token ? `token=${encodeURIComponent(token)}&` : "";
+  let body;
+  if (wpp?.connected) {
+    body = "<p>✅ WhatsApp conectado. Nenhum QR Code pendente.</p>";
+  } else if (qrState?.qr) {
+    const cacheBuster = encodeURIComponent(qrState.updatedAt || "");
+    body = [
+      `<img src="/qr.png?${escapeHtml(tokenQuery)}v=${cacheBuster}" alt="QR Code de pareamento do WhatsApp" width="320" height="320">`,
+      "<p>Abra o WhatsApp &gt; Aparelhos conectados &gt; Conectar um aparelho.</p>",
+      `<p><small>Gerado em ${escapeHtml(qrState.updatedAt || "-")}. O QR muda a cada ~20s; a pagina atualiza sozinha.</small></p>`,
+    ].join("\n");
+  } else {
+    body = "<p>⏳ Aguardando QR Code... (se ja existir sessao salva, o bot tenta reconectar sem QR)</p>";
+  }
+
+  return `<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="5">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G_aBot — Pareamento WhatsApp</title>
+<style>body{font-family:system-ui,sans-serif;text-align:center;padding:2rem 1rem;background:#111;color:#eee}img{background:#fff;padding:8px;border-radius:8px;max-width:100%;height:auto;box-sizing:border-box}</style>
+</head>
+<body>
+<h1>G_aBot — Pareamento WhatsApp</h1>
+${body}
+</body>
+</html>`;
+};
+
 /**
  * Normaliza um destinatário WhatsApp (telefone E.164/nacional com DDI ou JID explícito)
  * para uso administrativo seguro.
@@ -190,11 +255,49 @@ export function startHealthAndAdminServer({
   }),
   sendAdminMessage = async () => ({ ok: false, error: "not_initialized" }),
   sendDirectMessage = async () => ({ ok: false, error: "not_initialized" }),
+  getQrState = () => ({ qr: null, updatedAt: null }),
   supabaseConfigured = false,
 } = {}) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://localhost");
     const pathname = url.pathname;
+
+    // 0. Pareamento WhatsApp: QR Code como pagina HTML e PNG.
+    //    O QR concede acesso total a conta, entao exige o segredo quando configurado.
+    if (req.method === "GET" && (pathname === "/qr" || pathname === "/qr.png")) {
+      const token = extractRequestToken(req, url);
+      if (webhookSecret && !verifyBearerSecret(token, webhookSecret)) {
+        return sendJson(res, 401, {
+          ok: false,
+          error: "Informe o GABOT_WEBHOOK_SECRET via ?token= ou Authorization: Bearer.",
+        });
+      }
+
+      const qrState = getQrState() || { qr: null, updatedAt: null };
+
+      if (pathname === "/qr") {
+        return sendHtml(res, 200, buildQrPage(qrState, getWhatsappState() || {}, token));
+      }
+
+      if (!qrState.qr) {
+        return sendJson(res, 404, { ok: false, error: "Nenhum QR Code pendente." });
+      }
+
+      try {
+        const png = await renderQrPng(qrState.qr);
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Cache-Control": "no-store",
+          "Content-Length": png.length,
+        });
+        return res.end(png);
+      } catch (err) {
+        return sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
 
     // 1. Liveness barato
     if (req.method === "GET" && (pathname === "/healthz" || pathname === "/api/healthz")) {
