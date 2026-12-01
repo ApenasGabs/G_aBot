@@ -7,6 +7,7 @@ import { setupDatabase } from "./src/db/schema.js";
 import { getAIConfig, isAIEnabled } from "./src/services/aiCouponParser.js";
 import { startBackupScheduler } from "./src/services/backupService.js";
 import { startHealthAndAdminServer } from "./src/services/healthServer.js";
+import { getPendingQr } from "./src/services/qrState.js";
 import { ensureOllamaOnline, getOllamaInstanceStatus } from "./src/services/ollamaManager.js";
 import { flushAllPending, syncFromSupabaseOnBoot } from "./src/services/supabaseSync.js";
 
@@ -107,6 +108,7 @@ async function main() {
       port: BOT_CONFIG.healthPort,
       host: BOT_CONFIG.healthHost,
       webhookSecret: BOT_CONFIG.webhookSecret,
+      getQrState: getPendingQr,
       checkDatabase: () => {
         const row = db.prepare("SELECT 1 AS ok").get();
         return { ok: row?.ok === 1 };
