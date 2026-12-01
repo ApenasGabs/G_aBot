@@ -36,6 +36,7 @@ test("buildQrPage renderiza estados conectado, aguardando e com QR (escapando to
   );
   assert.match(withQr, /<img src="\/qr\.png\?token=a%22b%3Cc&amp;v=/);
   assert.match(withQr, /http-equiv="refresh"/);
+  assert.match(withQr, /max-width:100%;height:auto;box-sizing:border-box/);
 });
 
 test("GET /qr e /qr.png exigem segredo, servem HTML e PNG e retornam 404 sem QR", async () => {

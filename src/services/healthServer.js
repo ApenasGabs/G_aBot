@@ -198,7 +198,7 @@ export const buildQrPage = (qrState, wpp, token) => {
 <meta http-equiv="refresh" content="5">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>G_aBot — Pareamento WhatsApp</title>
-<style>body{font-family:system-ui,sans-serif;text-align:center;padding:2rem;background:#111;color:#eee}img{background:#fff;padding:8px;border-radius:8px}</style>
+<style>body{font-family:system-ui,sans-serif;text-align:center;padding:2rem 1rem;background:#111;color:#eee}img{background:#fff;padding:8px;border-radius:8px;max-width:100%;height:auto;box-sizing:border-box}</style>
 </head>
 <body>
 <h1>G_aBot — Pareamento WhatsApp</h1>
