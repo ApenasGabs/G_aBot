@@ -114,9 +114,37 @@ async function main() {
         return { ok: row?.ok === 1 };
       },
       getWhatsappState: () =>
-        wppClient?.getHealthState
-          ? wppClient.getHealthState()
-          : { connected: false, loggedOut: false, reconnectAttempt: 0, recentDisconnects3m: 0 },
+        wppClient?.getSessionStatus
+          ? wppClient.getSessionStatus()
+          : wppClient?.getHealthState
+            ? wppClient.getHealthState()
+            : {
+                connected: false,
+                loggedOut: false,
+                paused: false,
+                needsManualReset: false,
+                isResetting: false,
+                reconnectAttempt: 0,
+                failedReconnectAttempts: 0,
+                recentDisconnects3m: 0,
+                lastConnectedAt: null,
+                lastDisconnectedAt: null,
+                lastDisconnectAt: null,
+                lastDisconnectCode: null,
+                lastDisconnectReason: null,
+              },
+      resetWhatsappSession: async () => {
+        if (!wppClient?.resetSession) {
+          return { ok: false, statusCode: 503, error: "Bot WhatsApp ainda inicializando." };
+        }
+        return wppClient.resetSession();
+      },
+      reconnectWhatsapp: async () => {
+        if (!wppClient?.reconnect) {
+          return { ok: false, statusCode: 503, error: "Bot WhatsApp ainda inicializando." };
+        }
+        return wppClient.reconnect();
+      },
       sendAdminMessage: async (text) => {
         if (!wppClient?.sendAdminMessage) {
           return { ok: false, error: "Bot WhatsApp ainda inicializando." };
@@ -186,6 +214,9 @@ async function main() {
     authDir: PATHS.authDir,
     logsGroupsDir: PATHS.logsGroupsDir,
     logsUsersDir: PATHS.logsUsersDir,
+    onControllerReady: (controller) => {
+      wppClient = controller;
+    },
   });
 }
 
@@ -205,6 +236,7 @@ const gracefulShutdown = async (signal) => {
     if (healthHttpServer) await healthHttpServer.close();
     if (botRepo) await flushAllPending(botRepo);
     await notifyShutdown();
+    if (wppClient?.dispose) wppClient.dispose();
   } catch (error) {
     console.log('Erro durante shutdown:', error.message);
   }

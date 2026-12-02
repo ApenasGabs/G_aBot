@@ -1,10 +1,24 @@
 import { initAuthCreds, BufferJSON, proto } from "@whiskeysockets/baileys";
 
 /**
+ * Remove apenas as tabelas de autenticacao Baileys (`wa_auth_creds` e `wa_auth_keys`),
+ * preservando todas as demais tabelas de negocio (ofertas, cupons, usuarios, filtros).
+ *
+ * @param {import("better-sqlite3").Database} db
+ */
+export const clearSqliteAuthState = (db) => {
+  const clearTx = db.transaction(() => {
+    db.prepare("DELETE FROM wa_auth_creds").run();
+    db.prepare("DELETE FROM wa_auth_keys").run();
+  });
+  clearTx();
+};
+
+/**
  * Custom authentication state for Baileys using SQLite (better-sqlite3).
  *
  * @param {import("better-sqlite3").Database} db - The better-sqlite3 database instance
- * @returns {Promise<{state: import("@whiskeysockets/baileys").AuthenticationState, saveCreds: () => Promise<void>}>}
+ * @returns {Promise<{state: import("@whiskeysockets/baileys").AuthenticationState, saveCreds: () => Promise<void>, clearState: () => void}>}
  */
 export const useSqliteAuthState = async (db) => {
   // Prepared statements for creds
@@ -108,9 +122,7 @@ export const useSqliteAuthState = async (db) => {
 
   const clearState = () => {
     try {
-      db.prepare("DELETE FROM wa_auth_creds").run();
-      db.prepare("DELETE FROM wa_auth_keys").run();
-      console.log("[SQLite Auth] Sessão apagada com sucesso do banco de dados.");
+      clearSqliteAuthState(db);
     } catch (err) {
       console.error("[SQLite Auth] Erro ao limpar sessão:", err);
     }
