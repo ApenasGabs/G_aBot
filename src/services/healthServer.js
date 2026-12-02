@@ -175,42 +175,299 @@ const extractRequestToken = (req, url) => {
   return url.searchParams.get("token") || "";
 };
 
+const formatConnectedNumber = (jid) => {
+  if (!jid || typeof jid !== "string") return "";
+  const base = jid.split("@")[0] || "";
+  return base.split(":")[0] || "";
+};
+
+const formatDisplayTimestamp = (iso) => {
+  if (!iso) return "";
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return String(iso);
+  return parsed.toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
+};
+
 /**
- * Monta a pagina HTML de pareamento (auto-refresh a cada 5s).
+ * Monta a pagina HTML de pareamento e manutencao de sessao (auto-refresh a cada 5s).
  *
  * @param {{ qr: string | null, updatedAt: string | null }} qrState
- * @param {{ connected?: boolean }} wpp
+ * @param {{
+ *   connected?: boolean,
+ *   loggedOut?: boolean,
+ *   paused?: boolean,
+ *   needsManualReset?: boolean,
+ *   isResetting?: boolean,
+ *   connectedJid?: string | null,
+ *   failedReconnectAttempts?: number,
+ *   reconnectAttempt?: number,
+ *   lastDisconnectCode?: number | string | null,
+ *   lastDisconnectReason?: string | null,
+ *   lastDisconnectAt?: string | null,
+ *   lastDisconnectedAt?: string | null,
+ *   lastConnectedAt?: string | null,
+ * }} wpp
  * @param {string} token
  * @returns {string}
  */
 export const buildQrPage = (qrState, wpp, token) => {
+  const state = wpp || {};
+  const connected = Boolean(state.connected);
+  const loggedOut = Boolean(state.loggedOut);
+  const paused = Boolean(state.paused);
+  const needsManualReset = Boolean(state.needsManualReset);
+  const isResetting = Boolean(state.isResetting);
+  const failedAttempts = Number.isFinite(Number(state.failedReconnectAttempts))
+    ? Math.max(0, Number(state.failedReconnectAttempts))
+    : 0;
+  const lastDisconnectCode =
+    state.lastDisconnectCode !== undefined && state.lastDisconnectCode !== null
+      ? String(state.lastDisconnectCode)
+      : "";
+  const lastDisconnectReason = state.lastDisconnectReason
+    ? String(state.lastDisconnectReason)
+    : "";
+  const lastDisconnectAt = state.lastDisconnectAt || state.lastDisconnectedAt || null;
+  const connectedNumber = formatConnectedNumber(state.connectedJid);
+
   const tokenQuery = token ? `token=${encodeURIComponent(token)}&` : "";
-  let body;
-  if (wpp?.connected) {
-    body = "<p>✅ WhatsApp conectado. Nenhum QR Code pendente.</p>";
+
+  let badgeClass = "badge-warn";
+  let badgeText = "⏳ Conectando / Aguardando QR";
+  if (isResetting) {
+    badgeClass = "badge-info";
+    badgeText = "🔄 Resetando sessão...";
+  } else if (connected) {
+    badgeClass = "badge-ok";
+    badgeText = connectedNumber
+      ? `✅ WhatsApp conectado (${connectedNumber})`
+      : "✅ WhatsApp conectado";
+  } else if (qrState?.qr) {
+    badgeClass = "badge-info";
+    badgeText = "📱 Aguardando leitura do QR Code";
+  } else if (loggedOut) {
+    badgeClass = "badge-danger";
+    badgeText = "🔴 Sessão deslogada (401)";
+  } else if (paused || needsManualReset) {
+    badgeClass = "badge-danger";
+    badgeText = "⚠️ Reconexão automática pausada";
+  }
+
+  let qrSection;
+  if (connected) {
+    qrSection = [
+      `<p class="status-note">✅ WhatsApp conectado${connectedNumber ? ` (<strong>${escapeHtml(connectedNumber)}</strong>)` : ""}. Nenhum QR Code pendente.</p>`,
+    ].join("\n");
   } else if (qrState?.qr) {
     const cacheBuster = encodeURIComponent(qrState.updatedAt || "");
-    body = [
-      `<img src="/qr.png?${escapeHtml(tokenQuery)}v=${cacheBuster}" alt="QR Code de pareamento do WhatsApp" width="320" height="320">`,
-      "<p>Abra o WhatsApp &gt; Aparelhos conectados &gt; Conectar um aparelho.</p>",
-      `<p><small>Gerado em ${escapeHtml(qrState.updatedAt || "-")}. O QR muda a cada ~20s; a pagina atualiza sozinha.</small></p>`,
+    qrSection = [
+      `<div class="qr-box"><img src="/qr.png?${escapeHtml(tokenQuery)}v=${cacheBuster}" alt="QR Code de pareamento do WhatsApp" width="320" height="320"></div>`,
+      `<p class="status-note">Abra o WhatsApp &gt; Aparelhos conectados &gt; Conectar um aparelho.</p>`,
+      `<p class="meta-note">Gerado em ${escapeHtml(formatDisplayTimestamp(qrState.updatedAt) || "-")}. O QR muda a cada ~20s; a página atualiza automaticamente.</p>`,
     ].join("\n");
+  } else if (paused || needsManualReset || loggedOut) {
+    qrSection = `<p class="status-note">⏳ Aguardando QR Code — a reconexão automática foi pausada para manter esta tela acessível. Clique em <strong>Apagar sessão antiga e gerar novo QR</strong> ou tente reconectar abaixo.</p>`;
   } else {
-    body = "<p>⏳ Aguardando QR Code... (se ja existir sessao salva, o bot tenta reconectar sem QR)</p>";
+    qrSection = `<p class="status-note">⏳ Aguardando QR Code... (se já existir sessão salva, o bot tenta reconectar sem QR)</p>`;
   }
+
+  const disconnectSummaryParts = [];
+  if (lastDisconnectCode) {
+    disconnectSummaryParts.push(`Código ${lastDisconnectCode}`);
+  }
+  if (lastDisconnectReason) {
+    disconnectSummaryParts.push(lastDisconnectReason);
+  }
+  const disconnectSummary = disconnectSummaryParts.length > 0
+    ? disconnectSummaryParts.join(" — ")
+    : "Nenhuma desconexão recente";
+
+  const disabledAttr = isResetting ? " disabled" : "";
+  const actionButtons = connected
+    ? `<button type="button" class="btn btn-danger-outline" data-action="reset"${disabledAttr}>Desconectar / Trocar número</button>`
+    : [
+        `<button type="button" class="btn btn-danger" data-action="reset"${disabledAttr}>Apagar sessão antiga e gerar novo QR</button>`,
+        `<button type="button" class="btn btn-secondary" data-action="reconnect"${disabledAttr}>Tentar reconectar</button>`,
+      ].join("\n      ");
 
   return `<!doctype html>
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="refresh" content="5">
+<noscript><meta http-equiv="refresh" content="5"></noscript>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>G_aBot — Pareamento WhatsApp</title>
-<style>body{font-family:system-ui,sans-serif;text-align:center;padding:2rem 1rem;background:#111;color:#eee}img{background:#fff;padding:8px;border-radius:8px;max-width:100%;height:auto;box-sizing:border-box}</style>
+<style>
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;padding:0;max-width:100%;overflow-x:hidden}
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0d1117;color:#e6edf3;line-height:1.5;padding:1.25rem .875rem}
+.container{width:100%;max-width:520px;margin:0 auto}
+.card{background:#161b22;border:1px solid #30363d;border-radius:14px;padding:1.25rem;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+header{text-align:center;margin-bottom:1rem}
+h1{margin:0 0 .65rem;font-size:1.35rem;font-weight:700;color:#f0f6fc}
+.badge{display:inline-block;padding:.35rem .75rem;border-radius:999px;font-size:.875rem;font-weight:600;max-width:100%;word-break:break-word}
+.badge-ok{background:#123320;color:#56d364;border:1px solid #238636}
+.badge-info{background:#102a43;color:#79c0ff;border:1px solid #1f6feb}
+.badge-warn{background:#342608;color:#e3b341;border:1px solid #9e6a03}
+.badge-danger{background:#3d1319;color:#ff7b72;border:1px solid #da3633}
+.qr-section{text-align:center;margin:1rem 0}
+.qr-box{display:inline-block;max-width:100%;background:#fff;padding:10px;border-radius:12px}
+img{display:block;margin:0 auto;background:#fff;padding:8px;border-radius:8px;max-width:100%;height:auto;box-sizing:border-box}
+.status-note{margin:.75rem 0 .25rem;color:#e6edf3;font-size:.95rem;word-break:break-word}
+.meta-note{margin:.25rem 0 0;color:#8b949e;font-size:.82rem;word-break:break-word}
+.diagnostics{margin:1rem 0;padding:.875rem;background:#0d1117;border:1px solid #21262d;border-radius:10px;text-align:left;font-size:.875rem}
+.diag-row{display:flex;justify-content:space-between;align-items:flex-start;gap:.75rem;padding:.35rem 0;border-bottom:1px solid #21262d}
+.diag-row:last-child{border-bottom:none;padding-bottom:0}
+.diag-row:first-child{padding-top:0}
+.diag-label{color:#8b949e;flex:0 0 auto}
+.diag-value{color:#e6edf3;font-weight:600;text-align:right;word-break:break-word;min-width:0}
+.actions{display:flex;flex-direction:column;gap:.65rem;margin-top:1rem}
+.btn{width:100%;min-height:44px;padding:.7rem 1rem;border-radius:10px;font-size:.95rem;font-weight:600;cursor:pointer;border:1px solid transparent;transition:opacity .15s ease,background .15s ease}
+.btn:focus-visible{outline:2px solid #58a6ff;outline-offset:2px}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+.btn-danger{background:#da3633;color:#fff;border-color:#f85149}
+.btn-danger:hover:not(:disabled){background:#b62324}
+.btn-danger-outline{background:transparent;color:#ff7b72;border-color:#da3633}
+.btn-danger-outline:hover:not(:disabled){background:#3d1319}
+.btn-secondary{background:#21262d;color:#f0f6fc;border-color:#30363d}
+.btn-secondary:hover:not(:disabled){background:#30363d}
+.feedback{margin-top:.85rem;padding:.75rem .9rem;border-radius:10px;font-size:.875rem;text-align:left;word-break:break-word;display:none}
+.feedback.is-visible{display:block}
+.feedback.is-info{background:#102a43;color:#79c0ff;border:1px solid #1f6feb}
+.feedback.is-ok{background:#123320;color:#56d364;border:1px solid #238636}
+.feedback.is-error{background:#3d1319;color:#ff7b72;border:1px solid #da3633}
+.hint{margin-top:.85rem;color:#8b949e;font-size:.78rem;text-align:center}
+@media(min-width:520px){body{padding:2rem 1rem}.card{padding:1.5rem}.actions{flex-direction:row}.btn{flex:1 1 0}}
+</style>
 </head>
 <body>
-<h1>G_aBot — Pareamento WhatsApp</h1>
-${body}
+<main class="container">
+  <section class="card" aria-label="Status e manutenção da sessão WhatsApp">
+    <header>
+      <h1>G_aBot — Pareamento WhatsApp</h1>
+      <span class="badge ${badgeClass}">${escapeHtml(badgeText)}</span>
+    </header>
+    <div class="qr-section">
+      ${qrSection}
+    </div>
+    <section class="diagnostics" aria-label="Diagnóstico da conexão">
+      <div class="diag-row">
+        <span class="diag-label">Tentativas falhas de reconexão:</span>
+        <span class="diag-value">${failedAttempts}</span>
+      </div>
+      <div class="diag-row">
+        <span class="diag-label">Última desconexão:</span>
+        <span class="diag-value">${escapeHtml(disconnectSummary)}</span>
+      </div>
+      ${lastDisconnectAt ? `<div class="diag-row"><span class="diag-label">Horário da última queda:</span><span class="diag-value">${escapeHtml(formatDisplayTimestamp(lastDisconnectAt))}</span></div>` : ""}
+      ${state.lastConnectedAt ? `<div class="diag-row"><span class="diag-label">Última conexão OK:</span><span class="diag-value">${escapeHtml(formatDisplayTimestamp(state.lastConnectedAt))}</span></div>` : ""}
+    </section>
+    <div class="actions">
+      ${actionButtons}
+    </div>
+    <div id="action-feedback" class="feedback" role="status" aria-live="polite"></div>
+    <p class="hint">Resetar a sessão apaga apenas as credenciais do WhatsApp. Ofertas, cupons, filtros e grupos são preservados.</p>
+  </section>
+</main>
+<script>
+(function () {
+  var REFRESH_MS = 5000;
+  var actionInFlight = false;
+  var refreshTimer = null;
+  var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-action]"));
+  var feedbackEl = document.getElementById("action-feedback");
+
+  function scheduleRefresh(delayMs) {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(function () {
+      if (!actionInFlight) window.location.reload();
+    }, typeof delayMs === "number" ? delayMs : REFRESH_MS);
+  }
+
+  function showFeedback(kind, message) {
+    if (!feedbackEl) return;
+    feedbackEl.className = "feedback is-visible is-" + kind;
+    feedbackEl.textContent = message;
+  }
+
+  function setBusy(busy, activeBtn, label) {
+    actionInFlight = busy;
+    buttons.forEach(function (btn) {
+      btn.disabled = busy;
+      if (busy && btn === activeBtn) {
+        btn.setAttribute("data-orig-label", btn.textContent);
+        btn.textContent = label;
+      } else if (!busy && btn.getAttribute("data-orig-label")) {
+        btn.textContent = btn.getAttribute("data-orig-label");
+        btn.removeAttribute("data-orig-label");
+      }
+    });
+  }
+
+  function getAuthHeaders() {
+    var params = new URLSearchParams(window.location.search);
+    var token = params.get("token") || "";
+    var headers = { "Content-Type": "application/json" };
+    if (token) headers.Authorization = "Bearer " + token;
+    return headers;
+  }
+
+  buttons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      if (actionInFlight) return;
+      var action = btn.getAttribute("data-action");
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+
+      if (action === "reset") {
+        var confirmed = window.confirm(
+          "Deseja apagar a sessão atual do WhatsApp e gerar um novo QR Code? Ofertas, cupons e grupos serão mantidos."
+        );
+        if (!confirmed) {
+          scheduleRefresh();
+          return;
+        }
+      }
+
+      var endpoint = action === "reset" ? "/api/whatsapp/reset-session" : "/api/whatsapp/reconnect";
+      var busyLabel = action === "reset" ? "Resetando sessão..." : "Reconectando...";
+      setBusy(true, btn, busyLabel);
+      showFeedback("info", action === "reset" ? "Limpando sessão antiga e solicitando novo QR Code..." : "Solicitando nova tentativa de reconexão...");
+
+      fetch(endpoint, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: "{}",
+      })
+        .then(function (res) {
+          return res.json().catch(function () { return {}; }).then(function (data) {
+            return { ok: res.ok, status: res.status, data: data };
+          });
+        })
+        .then(function (result) {
+          if (result.ok) {
+            showFeedback("ok", (result.data && result.data.message) || "Operação concluída! Atualizando página...");
+            setTimeout(function () { window.location.reload(); }, 1200);
+            return;
+          }
+          var errMsg = (result.data && result.data.error) || ("Erro HTTP " + result.status);
+          showFeedback("error", errMsg);
+          setBusy(false, btn);
+          scheduleRefresh();
+        })
+        .catch(function (err) {
+          showFeedback("error", "Falha de comunicação com o servidor: " + (err && err.message ? err.message : "erro desconhecido"));
+          setBusy(false, btn);
+          scheduleRefresh();
+        });
+    });
+  });
+
+  scheduleRefresh();
+})();
+</script>
 </body>
 </html>`;
 };
@@ -255,11 +512,27 @@ export function startHealthAndAdminServer({
   getWhatsappState = () => ({
     connected: false,
     loggedOut: false,
+    paused: false,
+    needsManualReset: false,
+    isResetting: false,
     reconnectAttempt: 0,
+    failedReconnectAttempts: 0,
     recentDisconnects3m: 0,
     lastConnectedAt: null,
     lastDisconnectedAt: null,
+    lastDisconnectAt: null,
+    lastDisconnectCode: null,
     lastDisconnectReason: null,
+  }),
+  resetWhatsappSession = async () => ({
+    ok: false,
+    statusCode: 503,
+    error: "Controlador WhatsApp indisponivel para reset.",
+  }),
+  reconnectWhatsapp = async () => ({
+    ok: false,
+    statusCode: 503,
+    error: "Controlador WhatsApp indisponivel para reconexao.",
   }),
   sendAdminMessage = async () => ({ ok: false, error: "not_initialized" }),
   sendDirectMessage = async () => ({ ok: false, error: "not_initialized" }),
@@ -268,6 +541,8 @@ export function startHealthAndAdminServer({
   getQrState = () => ({ qr: null, updatedAt: null }),
   supabaseConfigured = false,
 } = {}) {
+  let sessionActionInFlight = null;
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://localhost");
     const pathname = url.pathname;
@@ -306,6 +581,63 @@ export function startHealthAndAdminServer({
           ok: false,
           error: err instanceof Error ? err.message : String(err),
         });
+      }
+    }
+
+    // 0b. Manutencao de sessao WhatsApp via web (/qr): reset e reconexao manual
+    if (
+      req.method === "POST" &&
+      (pathname === "/api/whatsapp/reset-session" || pathname === "/api/whatsapp/reconnect")
+    ) {
+      const token = extractRequestToken(req, url);
+      if (webhookSecret && !verifyBearerSecret(token, webhookSecret)) {
+        return sendJson(res, 401, {
+          ok: false,
+          error: "Informe o GABOT_WEBHOOK_SECRET via ?token= ou Authorization: Bearer.",
+        });
+      }
+
+      const actionName = pathname === "/api/whatsapp/reset-session" ? "reset" : "reconnect";
+      if (sessionActionInFlight) {
+        return sendJson(res, 409, {
+          ok: false,
+          inProgress: true,
+          error: `Operação '${sessionActionInFlight}' já está em andamento. Aguarde a conclusão.`,
+        });
+      }
+
+      sessionActionInFlight = actionName;
+      try {
+        const result =
+          actionName === "reset"
+            ? await resetWhatsappSession()
+            : await reconnectWhatsapp();
+
+        if (!result || result.ok === false) {
+          const status = result?.statusCode || (result?.inProgress ? 409 : 503);
+          return sendJson(res, status, {
+            ok: false,
+            ...(result?.inProgress ? { inProgress: true } : {}),
+            error: result?.error || "Nao foi possivel concluir a operacao na sessao WhatsApp.",
+            ...(result?.session ? { session: result.session } : {}),
+          });
+        }
+
+        return sendJson(res, 200, {
+          ok: true,
+          action: actionName,
+          message: result.message || "Operacao concluida com sucesso.",
+          ...(result.alreadyConnected ? { alreadyConnected: true } : {}),
+          ...(result.epoch !== undefined ? { epoch: result.epoch } : {}),
+          session: result.session || getWhatsappState() || {},
+        });
+      } catch (err) {
+        return sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        sessionActionInFlight = null;
       }
     }
 
@@ -366,10 +698,16 @@ export function startHealthAndAdminServer({
             status: wppLoggedOut ? "down" : wppConnected ? "ok" : "degraded",
             connected: wppConnected,
             loggedOut: wppLoggedOut,
+            paused: Boolean(wpp.paused),
+            needsManualReset: Boolean(wpp.needsManualReset),
+            isResetting: Boolean(wpp.isResetting),
             reconnectAttempt: wpp.reconnectAttempt ?? 0,
+            failedReconnectAttempts: wpp.failedReconnectAttempts ?? 0,
             recentDisconnects3m: wpp.recentDisconnects3m ?? 0,
             lastConnectedAt: wpp.lastConnectedAt ?? null,
             lastDisconnectedAt: wpp.lastDisconnectedAt ?? null,
+            lastDisconnectAt: wpp.lastDisconnectAt ?? wpp.lastDisconnectedAt ?? null,
+            lastDisconnectCode: wpp.lastDisconnectCode ?? null,
             lastDisconnectReason: wpp.lastDisconnectReason ?? null,
           },
           supabase: {

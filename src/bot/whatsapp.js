@@ -3,8 +3,9 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   WAMessageStubType,
 } from "@whiskeysockets/baileys";
-import { useSqliteAuthState } from "./sqliteAuthState.js";
+import { clearSqliteAuthState, useSqliteAuthState } from "./sqliteAuthState.js";
 import { createBaileysLogger } from "./baileysLogger.js";
+import fs from "node:fs";
 import path from "node:path";
 import qrcode from "qrcode-terminal";
 import { BOT_CONFIG, SOMMELIER_CONFIG } from "../config.js";
@@ -26,8 +27,6 @@ import { handlePrivateCommand } from "./commands.js";
 import { buildCouponAlertMessage } from "./couponAlertMessage.js";
 import { findMatches } from "./matching.js";
 import { handleUnmappedPrivateMessage } from "./unmappedMessageHandler.js";
-
-const disconnectTimestamps = [];
 
 const baileysLogger = createBaileysLogger({ level: "warn" });
 
@@ -193,9 +192,11 @@ const getReconnectDelay = (attempt) => {
  * @param {number} code - Status code
  * @returns {string} Descrição
  */
-const describeStatusCode = (code) => {
+export const describeStatusCode = (code) => {
   const descriptions = {
     [DisconnectReason.loggedOut]: "Sessão deslogada pelo WhatsApp (401)",
+    403: "Acesso negado / sessão rejeitada pelo WhatsApp (403)",
+    405: "Conexão rejeitada pelo servidor WhatsApp (405)",
     [DisconnectReason.connectionClosed]: "Conexão fechada (428)",
     [DisconnectReason.connectionLost]: "Conexão perdida (408)",
     [DisconnectReason.connectionReplaced]: "Conexão substituída por outro dispositivo (440)",
@@ -204,6 +205,9 @@ const describeStatusCode = (code) => {
     [DisconnectReason.restartRequired]: "Restart obrigatório (515)",
     [DisconnectReason.multideviceMismatch]: "Incompatibilidade de multi-device (411)",
   };
+  if (code === null || code === undefined) {
+    return "Desconexão sem código informado";
+  }
   return descriptions[code] || `Código desconhecido (${code})`;
 };
 
@@ -213,30 +217,206 @@ export async function initWhatsappBot({
   authDir,
   logsGroupsDir,
   logsUsersDir,
+  createSocket = makeWASocket,
+  fetchVersion = fetchLatestBaileysVersion,
+  authStateFactory = useSqliteAuthState,
+  clearAuthState = clearSqliteAuthState,
+  onQrGenerated = (qr) => qrcode.generate(qr, { small: true }),
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+  startupWaitMs = 30000,
+  maxRecentDisconnects = 3,
+  recentDisconnectWindowMs = 180000,
+  onControllerReady = null,
 }) {
   let client = null;
+  let connectionEpoch = 0;
+  let reconnectTimer = null;
+  let adminNotifyTimer = null;
+  let operationInFlight = null;
+  let isResetting = false;
+  let disposed = false;
+
   const sommelierLimiter = createRateLimiter({
     max: SOMMELIER_CONFIG.rateLimitMax,
     windowMs: SOMMELIER_CONFIG.rateLimitWindowMs,
   });
   let ready = false;
   let loggedOut = false;
+  let paused = false;
+  let needsManualReset = false;
   let reconnectAttempt = 0;
+  let failedReconnectAttempts = 0;
   let lastConnectedAt = null;
   let lastDisconnectedAt = null;
+  let lastDisconnectCode = null;
   let lastDisconnectReason = null;
+  let connectedJid = null;
+  const disconnectTimestamps = [];
   const groupNameCache = new Map();
   const privateUserNameCache = new Map();
   const ciphertextRecoveryCooldowns = new Map();
 
-  const connect = async () => {
-    // Carregar auth state do SQLite
-    const { state, saveCreds, clearState } = await useSqliteAuthState(db);
-    const { version } = await fetchLatestBaileysVersion();
+  const cancelTimers = () => {
+    if (reconnectTimer !== null) {
+      clearTimeoutFn(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (adminNotifyTimer !== null) {
+      clearTimeoutFn(adminNotifyTimer);
+      adminNotifyTimer = null;
+    }
+  };
 
-    connLog(`Iniciando conexão (tentativa ${reconnectAttempt + 1}, versão WA: ${version.join(".")})`);
+  const teardownSocket = (sock) => {
+    if (!sock) return;
+    try {
+      if (typeof sock.ev?.removeAllListeners === "function") {
+        sock.ev.removeAllListeners("connection.update");
+        sock.ev.removeAllListeners("creds.update");
+        sock.ev.removeAllListeners("messages.upsert");
+      }
+    } catch (err) {
+      connLog(`Aviso ao remover listeners do socket antigo: ${err?.message || err}`);
+    }
 
-    client = makeWASocket({
+    try {
+      if (typeof sock.end === "function") {
+        sock.end(new Error("session_superseded"));
+      }
+    } catch (err) {
+      connLog(`Aviso ao encerrar socket antigo via end(): ${err?.message || err}`);
+    }
+
+    try {
+      if (typeof sock.ws?.close === "function") {
+        sock.ws.close();
+      }
+    } catch (err) {
+      connLog(`Aviso ao fechar WebSocket antigo: ${err?.message || err}`);
+    }
+  };
+
+  const removeCrashLoopFlag = () => {
+    if (!authDir) return;
+    try {
+      const flagPath = path.join(authDir, "loop_crash.flag");
+      if (fs.existsSync(flagPath)) {
+        fs.unlinkSync(flagPath);
+      }
+    } catch (err) {
+      connLog(`Aviso ao remover loop_crash.flag: ${err?.message || err}`);
+    }
+  };
+
+  const getSessionStatus = () => {
+    const now = Date.now();
+    const recentDisconnects3m = disconnectTimestamps.filter(
+      (ts) => now - ts <= recentDisconnectWindowMs,
+    ).length;
+    return {
+      connected: ready,
+      loggedOut,
+      paused,
+      needsManualReset,
+      isResetting,
+      operationInFlight,
+      connectionEpoch,
+      connectedJid,
+      reconnectAttempt,
+      reconnectAttempts: reconnectAttempt,
+      failedReconnectAttempts,
+      recentDisconnects3m,
+      lastConnectedAt,
+      lastDisconnectedAt,
+      lastDisconnectAt: lastDisconnectedAt,
+      lastDisconnectCode,
+      lastDisconnectReason,
+    };
+  };
+
+  const scheduleReconnectOrPause = ({ myEpoch, statusCode }) => {
+    if (disposed || myEpoch !== connectionEpoch) return;
+
+    const now = Date.now();
+    disconnectTimestamps.push(now);
+    while (
+      disconnectTimestamps.length > 0 &&
+      now - disconnectTimestamps[0] > recentDisconnectWindowMs
+    ) {
+      disconnectTimestamps.shift();
+    }
+
+    if (disconnectTimestamps.length >= maxRecentDisconnects) {
+      paused = true;
+      needsManualReset = true;
+      cancelTimers();
+      connLog(
+        `⚠️ Loop de falhas de conexão detectado (${disconnectTimestamps.length} falhas em ${Math.round(recentDisconnectWindowMs / 60000)}min). Reconexão automática pausada para manter /qr acessível. Use /qr para reconectar ou resetar a sessão.`,
+      );
+      return;
+    }
+
+    let delay;
+    if (statusCode === DisconnectReason.connectionLost || statusCode === DisconnectReason.timedOut) {
+      delay = FAST_RECONNECT_DELAY_MS;
+    } else if (statusCode === DisconnectReason.restartRequired) {
+      delay = getReconnectDelay(Math.min(reconnectAttempt, 2));
+      connLog("Restart obrigatório detectado. Auth será recarregado na próxima tentativa.");
+    } else if (statusCode === DisconnectReason.connectionReplaced) {
+      delay = getReconnectDelay(3);
+      connLog("Conexão substituída por outro dispositivo. Aguardando antes de reconectar.");
+    } else {
+      delay = getReconnectDelay(reconnectAttempt);
+    }
+
+    connLog(`Reconectando em ${(delay / 1000).toFixed(0)}s... (tentativa ${reconnectAttempt + 1})`);
+    reconnectAttempt += 1;
+    const scheduledEpoch = myEpoch;
+    reconnectTimer = setTimeoutFn(() => {
+      reconnectTimer = null;
+      if (disposed || scheduledEpoch !== connectionEpoch) return;
+      void connect();
+    }, delay);
+  };
+
+  const connect = async (forcedEpoch = null) => {
+    if (disposed) return { ok: false, disposed: true };
+
+    const myEpoch = forcedEpoch ?? ++connectionEpoch;
+    cancelTimers();
+
+    const previousClient = client;
+    client = null;
+    ready = false;
+    connectedJid = null;
+    teardownSocket(previousClient);
+
+    let authResult;
+    let version;
+    try {
+      authResult = await authStateFactory(db);
+      if (disposed || myEpoch !== connectionEpoch) return { ok: false, stale: true };
+
+      const versionInfo = await fetchVersion();
+      if (disposed || myEpoch !== connectionEpoch) return { ok: false, stale: true };
+      version = versionInfo.version;
+    } catch (err) {
+      if (disposed || myEpoch !== connectionEpoch) return { ok: false, stale: true };
+      failedReconnectAttempts += 1;
+      lastDisconnectedAt = new Date().toISOString();
+      lastDisconnectCode = err?.output?.statusCode ?? null;
+      lastDisconnectReason = `Falha ao inicializar conexão: ${err?.message || "erro desconhecido"}`;
+      connLog(`Erro ao preparar conexão (epoch ${myEpoch}): ${err?.message || err}`);
+      scheduleReconnectOrPause({ myEpoch, statusCode: lastDisconnectCode });
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+
+    const { state, saveCreds, clearState } = authResult;
+
+    connLog(`Iniciando conexão (epoch ${myEpoch}, tentativa ${reconnectAttempt + 1}, versão WA: ${version.join(".")})`);
+
+    const sock = createSocket({
       auth: state,
       version,
       logger: baileysLogger,
@@ -251,6 +431,13 @@ export async function initWhatsappBot({
       getMessage: async () => undefined,
     });
 
+    if (disposed || myEpoch !== connectionEpoch) {
+      teardownSocket(sock);
+      return { ok: false, stale: true };
+    }
+
+    client = sock;
+
     // Verifica me.id ao invés de registered — registered fica false após desconexão longa
     const isNewDevice = !state.creds.me?.id;
     if (isNewDevice) {
@@ -260,7 +447,10 @@ export async function initWhatsappBot({
     }
 
     const dispatchQueue = createDispatchQueue(async (job) => {
-      await client.sendMessage(job.chatId, { text: job.text });
+      if (disposed || myEpoch !== connectionEpoch || !ready || client !== sock) {
+        return;
+      }
+      await sock.sendMessage(job.chatId, { text: job.text });
 
       await logUserMessage(logsUsersDir, {
         userId: job.chatId,
@@ -274,9 +464,14 @@ export async function initWhatsappBot({
       console.log(`Alerta enviado para ${job.chatId}`);
     }, BOT_CONFIG.dispatchIntervalMs);
 
-    client.ev.on("creds.update", saveCreds);
+    sock.ev.on("creds.update", async (...args) => {
+      if (disposed || myEpoch !== connectionEpoch) return;
+      await saveCreds(...args);
+    });
 
-    client.ev.on("connection.update", async (update) => {
+    sock.ev.on("connection.update", async (update) => {
+      if (disposed || myEpoch !== connectionEpoch) return;
+
       const { connection, qr, lastDisconnect } = update;
 
       if (qr && !state.creds.me?.id) {
@@ -284,7 +479,7 @@ export async function initWhatsappBot({
         connLog(
           `Escaneie o QR code com seu WhatsApp (ou abra http://<host>:${BOT_CONFIG.healthPort}/qr):`,
         );
-        qrcode.generate(qr, { small: true });
+        onQrGenerated(qr);
       }
 
       if (connection === "open" || connection === "close") {
@@ -292,31 +487,43 @@ export async function initWhatsappBot({
       }
 
       if (connection === "open") {
+        if (disposed || myEpoch !== connectionEpoch) return;
         ready = true;
         loggedOut = false;
+        paused = false;
+        needsManualReset = false;
+        isResetting = false;
+        reconnectAttempt = 0;
+        failedReconnectAttempts = 0;
+        disconnectTimestamps.length = 0;
         lastConnectedAt = new Date().toISOString();
-        reconnectAttempt = 0; // Reset backoff ao conectar com sucesso
+        lastDisconnectCode = null;
+        lastDisconnectReason = null;
+        connectedJid = sock.user?.id || state.creds.me?.id || null;
+        clearPendingQr();
         connLog("✅ Conexão estabelecida com sucesso");
 
         // Notifica grupo admin apenas em recuperacao de crash-loop (ou se ciclo rotineiro estiver explicitamente habilitado)
         if (BOT_CONFIG.adminGroupId) {
-          setTimeout(async () => {
+          const notifyEpoch = myEpoch;
+          adminNotifyTimer = setTimeoutFn(async () => {
+            adminNotifyTimer = null;
+            if (disposed || notifyEpoch !== connectionEpoch || !ready || client !== sock) return;
             try {
               const timestamp = new Date().toLocaleString("pt-BR", {
                 timeZone: "America/Sao_Paulo",
               });
 
-              const fs = await import("fs");
-              const flagPath = authDir + "/loop_crash.flag";
-              const recoveredFromCrashLoop = fs.existsSync(flagPath);
+              const flagPath = authDir ? path.join(authDir, "loop_crash.flag") : "";
+              const recoveredFromCrashLoop = Boolean(flagPath && fs.existsSync(flagPath));
 
               if (recoveredFromCrashLoop) {
                 fs.unlinkSync(flagPath);
-                await client.sendMessage(BOT_CONFIG.adminGroupId, {
+                await sock.sendMessage(BOT_CONFIG.adminGroupId, {
                   text: `⚠️ Bot recuperado de um loop de falhas (reinício forçado pelo sistema após 3 quedas)\nHorário: ${timestamp}`,
                 });
               } else if (BOT_CONFIG.notifyRoutineLifecycle) {
-                await client.sendMessage(BOT_CONFIG.adminGroupId, {
+                await sock.sendMessage(BOT_CONFIG.adminGroupId, {
                   text: `✅ Bot online\nHorário: ${timestamp}\nVersão: gabot-ofertas v0.3.3`,
                 });
               }
@@ -331,23 +538,28 @@ export async function initWhatsappBot({
       }
 
       if (connection === "close") {
+        if (disposed || myEpoch !== connectionEpoch) return;
         ready = false;
-        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        connectedJid = null;
+        const statusCode = lastDisconnect?.error?.output?.statusCode ?? null;
         const errorMessage = lastDisconnect?.error?.message || "desconhecido";
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-        loggedOut = !shouldReconnect;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const shouldReconnect = !isLoggedOut;
+        loggedOut = isLoggedOut;
+        failedReconnectAttempts += 1;
         lastDisconnectedAt = new Date().toISOString();
+        lastDisconnectCode = statusCode;
         lastDisconnectReason = describeStatusCode(statusCode);
 
-        connLog(`Desconectado | Status: ${lastDisconnectReason} | Motivo: ${errorMessage}`);
+        connLog(`Desconectado (epoch ${myEpoch}) | Status: ${lastDisconnectReason} | Motivo: ${errorMessage}`);
 
         // Notifica grupo admin sobre desconexão (só se for logout definitivo)
-        if (BOT_CONFIG.adminGroupId && !shouldReconnect) {
+        if (BOT_CONFIG.adminGroupId && isLoggedOut) {
           try {
             const timestamp = new Date().toLocaleString("pt-BR", {
               timeZone: "America/Sao_Paulo",
             });
-            await client.sendMessage(BOT_CONFIG.adminGroupId, {
+            await sock.sendMessage(BOT_CONFIG.adminGroupId, {
               text: `⚠️ Bot desconectado (logout)\nHorário: ${timestamp}\nStatus: ${describeStatusCode(statusCode)}`,
             });
           } catch (error) {
@@ -356,60 +568,29 @@ export async function initWhatsappBot({
               error.message,
             );
           }
+          if (disposed || myEpoch !== connectionEpoch) return;
         }
 
         if (shouldReconnect) {
-          const now = Date.now();
-          disconnectTimestamps.push(now);
-          // Manter apenas nos ultimos 3 minutos
-          while (disconnectTimestamps.length > 0 && now - disconnectTimestamps[0] > 180000) {
-            disconnectTimestamps.shift();
-          }
-
-          if (disconnectTimestamps.length >= 3) {
-             connLog("Detectado loop de reconexão (3 falhas em 3min). Reiniciando processo via PM2.");
-             import("fs").then(fs => {
-               if (!fs.existsSync(authDir)) fs.mkdirSync(authDir, { recursive: true });
-               fs.writeFileSync(authDir + "/loop_crash.flag", "1");
-               process.exit(1);
-             });
-             return;
-          }
-
-          // Calcular delay baseado no tipo de erro
-          let delay;
-          if (statusCode === DisconnectReason.connectionLost || statusCode === DisconnectReason.timedOut) {
-            // Timeout/perda de rede: reconectar rápido
-            delay = FAST_RECONNECT_DELAY_MS;
-          } else if (statusCode === DisconnectReason.restartRequired) {
-            // Restart obrigatório: recarregar auth com delay moderado
-            delay = getReconnectDelay(Math.min(reconnectAttempt, 2)); // max ~20s
-            connLog("Restart obrigatório detectado. Auth será recarregado na próxima tentativa.");
-          } else if (statusCode === DisconnectReason.connectionReplaced) {
-            // Conexão substituída: delay longo para evitar conflito
-            delay = getReconnectDelay(3); // ~40s
-            connLog("Conexão substituída por outro dispositivo. Aguardando antes de reconectar.");
-          } else {
-            // Default: backoff exponencial
-            delay = getReconnectDelay(reconnectAttempt);
-          }
-
-          connLog(`Reconectando em ${(delay / 1000).toFixed(0)}s... (tentativa ${reconnectAttempt + 1})`);
-          reconnectAttempt++;
-          setTimeout(connect, delay);
+          scheduleReconnectOrPause({ myEpoch, statusCode });
         } else {
-          connLog("❌ Sessão deslogada pelo WhatsApp. É necessário parear novamente via QR Code.");
-          clearState(); // Limpa as chaves automaticamente do banco de dados
-          connLog("A sessão antiga foi excluída automaticamente do banco de dados. Reinicie o bot para gerar um novo QR Code: pm2 restart gabot");
+          paused = true;
+          needsManualReset = true;
+          cancelTimers();
+          connLog("❌ Sessão deslogada pelo WhatsApp (401). Limpando credenciais e pausando reconexão automática para manter /qr acessível.");
+          clearState();
+          connLog("Acesse a página /qr para gerar um novo QR Code e parear novamente sem abrir o terminal.");
         }
       }
     });
 
-    client.ev.on("messages.upsert", async ({ messages, type }) => {
+    sock.ev.on("messages.upsert", async ({ messages, type }) => {
+      if (disposed || myEpoch !== connectionEpoch || client !== sock) return;
       if (!ready) return;
       if (type !== "notify" && type !== "append") return;
 
       for (const msg of messages) {
+        if (disposed || myEpoch !== connectionEpoch || client !== sock) break;
         if (msg.key?.fromMe) continue;
 
         const chatId = msg.key?.remoteJid ?? "";
@@ -825,9 +1006,190 @@ export async function initWhatsappBot({
         }
       }
     });
+    return { ok: true, epoch: myEpoch };
   };
 
-  await connect();
+  const resetSession = async () => {
+    if (disposed) {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: "Controlador WhatsApp encerrado.",
+      };
+    }
+
+    if (operationInFlight) {
+      return {
+        ok: false,
+        inProgress: true,
+        statusCode: 409,
+        error: `Operação '${operationInFlight}' já está em andamento. Aguarde a conclusão.`,
+      };
+    }
+
+    operationInFlight = "reset";
+    isResetting = true;
+    const myEpoch = ++connectionEpoch;
+
+    try {
+      connLog(`[RESET] Iniciando reset da sessão WhatsApp (epoch ${myEpoch})...`);
+      cancelTimers();
+
+      const previousClient = client;
+      client = null;
+      ready = false;
+      connectedJid = null;
+      teardownSocket(previousClient);
+
+      clearPendingQr();
+      removeCrashLoopFlag();
+
+      clearAuthState(db);
+
+      loggedOut = false;
+      paused = false;
+      needsManualReset = false;
+      reconnectAttempt = 0;
+      failedReconnectAttempts = 0;
+      disconnectTimestamps.length = 0;
+      lastDisconnectCode = null;
+      lastDisconnectReason = null;
+
+      const connResult = await connect(myEpoch);
+      if (connResult && connResult.ok === false && !connResult.stale) {
+        return {
+          ok: false,
+          statusCode: 500,
+          error: connResult.error || "Falha ao reiniciar pareamento após limpar sessão.",
+          session: getSessionStatus(),
+        };
+      }
+
+      return {
+        ok: true,
+        epoch: myEpoch,
+        message: "Sessão antiga removida. Aguardando geração de novo QR Code.",
+        session: getSessionStatus(),
+      };
+    } catch (err) {
+      connLog(`[RESET] Erro ao resetar sessão: ${err?.message || err}`);
+      return {
+        ok: false,
+        statusCode: 500,
+        error: err instanceof Error ? err.message : String(err),
+        session: getSessionStatus(),
+      };
+    } finally {
+      isResetting = false;
+      operationInFlight = null;
+    }
+  };
+
+  const reconnect = async () => {
+    if (disposed) {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: "Controlador WhatsApp encerrado.",
+      };
+    }
+
+    if (operationInFlight) {
+      return {
+        ok: false,
+        inProgress: true,
+        statusCode: 409,
+        error: `Operação '${operationInFlight}' já está em andamento. Aguarde a conclusão.`,
+      };
+    }
+
+    if (ready && client) {
+      return {
+        ok: true,
+        alreadyConnected: true,
+        epoch: connectionEpoch,
+        message: "WhatsApp já está conectado.",
+        session: getSessionStatus(),
+      };
+    }
+
+    operationInFlight = "reconnect";
+    const myEpoch = ++connectionEpoch;
+
+    try {
+      connLog(`[RECONNECT] Reconexão manual iniciada (epoch ${myEpoch})...`);
+      cancelTimers();
+
+      const previousClient = client;
+      client = null;
+      ready = false;
+      connectedJid = null;
+      teardownSocket(previousClient);
+
+      clearPendingQr();
+      paused = false;
+      needsManualReset = false;
+      loggedOut = false;
+      reconnectAttempt = 0;
+      disconnectTimestamps.length = 0;
+
+      const connResult = await connect(myEpoch);
+      if (connResult && connResult.ok === false && !connResult.stale) {
+        return {
+          ok: false,
+          statusCode: 500,
+          error: connResult.error || "Falha ao iniciar reconexão.",
+          session: getSessionStatus(),
+        };
+      }
+
+      return {
+        ok: true,
+        epoch: myEpoch,
+        message: "Nova tentativa de reconexão iniciada.",
+        session: getSessionStatus(),
+      };
+    } catch (err) {
+      connLog(`[RECONNECT] Erro ao reconectar: ${err?.message || err}`);
+      return {
+        ok: false,
+        statusCode: 500,
+        error: err instanceof Error ? err.message : String(err),
+        session: getSessionStatus(),
+      };
+    } finally {
+      operationInFlight = null;
+    }
+  };
+
+  let startupInterval = null;
+  let startupTimeout = null;
+  let resolveStartup = null;
+
+  const dispose = () => {
+    disposed = true;
+    ++connectionEpoch;
+    cancelTimers();
+    if (startupInterval) {
+      clearInterval(startupInterval);
+      startupInterval = null;
+    }
+    if (startupTimeout) {
+      clearTimeoutFn(startupTimeout);
+      startupTimeout = null;
+    }
+    const previousClient = client;
+    client = null;
+    ready = false;
+    connectedJid = null;
+    teardownSocket(previousClient);
+    clearPendingQr();
+    if (resolveStartup) {
+      const fn = resolveStartup;
+      resolveStartup = null;
+      fn(botController);
+    }
+  };
 
   const botController = {
     sendMessage: async (jid, content) => {
@@ -881,36 +1243,48 @@ export async function initWhatsappBot({
       }
       return { ok: true, to: targetJid };
     },
-    getHealthState: () => {
-      const now = Date.now();
-      const recentDisconnects3m = disconnectTimestamps.filter(
-        (ts) => now - ts <= 180000,
-      ).length;
-      return {
-        connected: ready,
-        loggedOut,
-        reconnectAttempt,
-        recentDisconnects3m,
-        lastConnectedAt,
-        lastDisconnectedAt,
-        lastDisconnectReason,
-      };
-    },
+    getHealthState: getSessionStatus,
+    getSessionStatus,
+    resetSession,
+    reconnect,
+    dispose,
   };
+
+  if (typeof onControllerReady === "function") {
+    onControllerReady(botController);
+  }
+
+  await connect();
+
+  if (ready || paused || loggedOut || disposed || startupWaitMs <= 0) {
+    return botController;
+  }
 
   // Retorna o controlador resiliente (mantem compatibilidade com .sendMessage)
   return new Promise((resolve) => {
-    const checkReady = setInterval(() => {
-      if (ready && client) {
-        clearInterval(checkReady);
+    resolveStartup = resolve;
+    startupInterval = setInterval(() => {
+      if ((ready && client) || paused || loggedOut || disposed) {
+        clearInterval(startupInterval);
+        startupInterval = null;
+        if (startupTimeout) {
+          clearTimeoutFn(startupTimeout);
+          startupTimeout = null;
+        }
+        resolveStartup = null;
         resolve(botController);
       }
     }, 100);
 
-    // Timeout de 30s para dar tempo ao pairing code sem travar o startup
-    setTimeout(() => {
-      clearInterval(checkReady);
+    // Timeout para dar tempo ao pairing code sem travar o startup
+    startupTimeout = setTimeoutFn(() => {
+      if (startupInterval) {
+        clearInterval(startupInterval);
+        startupInterval = null;
+      }
+      startupTimeout = null;
+      resolveStartup = null;
       resolve(botController);
-    }, 30000);
+    }, startupWaitMs);
   });
 }
