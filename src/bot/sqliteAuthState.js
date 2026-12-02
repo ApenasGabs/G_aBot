@@ -12,7 +12,6 @@ export const clearSqliteAuthState = (db) => {
     db.prepare("DELETE FROM wa_auth_keys").run();
   });
   clearTx();
-  console.log("[SQLite Auth] Sessão apagada com sucesso do banco de dados.");
 };
 
 /**
