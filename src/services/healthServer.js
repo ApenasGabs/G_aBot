@@ -508,6 +508,7 @@ export function startHealthAndAdminServer({
   port = 3091,
   host = "0.0.0.0",
   webhookSecret = "",
+  qrSecret = "",
   checkDatabase = () => ({ ok: true, latencyMs: 0 }),
   getWhatsappState = () => ({
     connected: false,
@@ -548,13 +549,13 @@ export function startHealthAndAdminServer({
     const pathname = url.pathname;
 
     // 0. Pareamento WhatsApp: QR Code como pagina HTML e PNG.
-    //    O QR concede acesso total a conta, entao exige o segredo quando configurado.
+    //    Protegido opcionalmente por GABOT_QR_TOKEN (desacoplado de GABOT_WEBHOOK_SECRET).
     if (req.method === "GET" && (pathname === "/qr" || pathname === "/qr.png")) {
       const token = extractRequestToken(req, url);
-      if (webhookSecret && !verifyBearerSecret(token, webhookSecret)) {
+      if (qrSecret && !verifyBearerSecret(token, qrSecret)) {
         return sendJson(res, 401, {
           ok: false,
-          error: "Informe o GABOT_WEBHOOK_SECRET via ?token= ou Authorization: Bearer.",
+          error: "Informe o GABOT_QR_TOKEN via ?token= ou Authorization: Bearer.",
         });
       }
 
@@ -590,10 +591,10 @@ export function startHealthAndAdminServer({
       (pathname === "/api/whatsapp/reset-session" || pathname === "/api/whatsapp/reconnect")
     ) {
       const token = extractRequestToken(req, url);
-      if (webhookSecret && !verifyBearerSecret(token, webhookSecret)) {
+      if (qrSecret && !verifyBearerSecret(token, qrSecret)) {
         return sendJson(res, 401, {
           ok: false,
-          error: "Informe o GABOT_WEBHOOK_SECRET via ?token= ou Authorization: Bearer.",
+          error: "Informe o GABOT_QR_TOKEN via ?token= ou Authorization: Bearer.",
         });
       }
 
