@@ -321,8 +321,9 @@ Compatibilidade ativa com atalhos e comandos antigos:
 
 ## QR nao aparece
 
-- confira se o terminal permite renderizacao adequada
-- reinicie o processo e verifique se a sessao em auth_info esta consistente
+- acesse `http://<host>:3091/qr` pelo navegador para visualizar o QR Code, acompanhar tentativas falhas de reconexão e resetar a sessão antiga sem abrir terminal
+- se `GABOT_QR_TOKEN` estiver definido no `.env`, informe `?token=<GABOT_QR_TOKEN>` ou `Authorization: Bearer <GABOT_QR_TOKEN>` (quando vazio, o acesso local é direto; `GABOT_WEBHOOK_SECRET` protege apenas `/api/admin/*`)
+- confira se o terminal permite renderizacao adequada caso esteja pareando via logs (`docker logs -f gabot`)
 
 ## Jornal sem resultados
 

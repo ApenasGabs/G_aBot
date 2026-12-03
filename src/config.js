@@ -79,6 +79,7 @@ export const BOT_CONFIG = {
   healthPort: parseInt(process.env.BOT_HEALTH_PORT || "3091", 10),
   healthHost: process.env.BOT_HEALTH_HOST || "0.0.0.0",
   webhookSecret: (process.env.GABOT_WEBHOOK_SECRET || "").trim(),
+  qrToken: (process.env.GABOT_QR_TOKEN || "").trim(),
 };
 
 export const SOMMELIER_CONFIG = {

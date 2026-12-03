@@ -39,12 +39,12 @@ test("buildQrPage renderiza estados conectado, aguardando e com QR (escapando to
   assert.match(withQr, /max-width:100%;height:auto;box-sizing:border-box/);
 });
 
-test("GET /qr e /qr.png exigem segredo, servem HTML e PNG e retornam 404 sem QR", async () => {
+test("GET /qr e /qr.png exigem GABOT_QR_TOKEN quando configurado, servem HTML e PNG e retornam 404 sem QR", async () => {
   let qrState = { qr: null, updatedAt: null };
   const srv = await startHealthAndAdminServer({
     port: 0,
     host: "127.0.0.1",
-    webhookSecret: "qr_secret",
+    qrSecret: "qr_secret",
     getWhatsappState: () => ({ connected: false, loggedOut: false }),
     getQrState: () => qrState,
   });
@@ -154,7 +154,7 @@ test("POST /api/whatsapp/reset-session e /reconnect respeitam segredo, bloqueiam
   const srv = await startHealthAndAdminServer({
     port: 0,
     host: "127.0.0.1",
-    webhookSecret: "session_secret",
+    qrSecret: "session_secret",
     getWhatsappState: () => wppState,
     resetWhatsappSession: async () => {
       resetCalls += 1;
@@ -247,24 +247,44 @@ test("POST /api/whatsapp/reset-session e /reconnect respeitam segredo, bloqueiam
   }
 });
 
-test("POST /api/whatsapp/reset-session e /reconnect ficam abertos sem GABOT_WEBHOOK_SECRET", async () => {
+test("POST /api/whatsapp/reset-session, /reconnect e GET /qr ficam abertos sem GABOT_QR_TOKEN mesmo com GABOT_WEBHOOK_SECRET configurado", async () => {
   const srv = await startHealthAndAdminServer({
     port: 0,
     host: "127.0.0.1",
+    webhookSecret: "admin_only_secret",
+    qrSecret: "",
+    getWhatsappState: () => ({ connected: false }),
+    getQrState: () => ({ qr: "2@abc,def", updatedAt: "2026-12-02T12:00:00.000Z" }),
     resetWhatsappSession: async () => ({ ok: true, message: "ok" }),
     reconnectWhatsapp: async () => ({ ok: true, message: "ok" }),
   });
 
   try {
-    const r1 = await fetch(`http://127.0.0.1:${srv.port}/api/whatsapp/reset-session`, {
+    const baseUrl = `http://127.0.0.1:${srv.port}`;
+
+    const qrRes = await fetch(`${baseUrl}/qr`);
+    assert.equal(qrRes.status, 200);
+
+    const pngRes = await fetch(`${baseUrl}/qr.png`);
+    assert.equal(pngRes.status, 200);
+
+    const r1 = await fetch(`${baseUrl}/api/whatsapp/reset-session`, {
       method: "POST",
     });
     assert.equal(r1.status, 200);
 
-    const r2 = await fetch(`http://127.0.0.1:${srv.port}/api/whatsapp/reconnect`, {
+    const r2 = await fetch(`${baseUrl}/api/whatsapp/reconnect`, {
       method: "POST",
     });
     assert.equal(r2.status, 200);
+
+    // Garante que /api/admin/notify continua protegido por GABOT_WEBHOOK_SECRET
+    const adminUnauth = await fetch(`${baseUrl}/api/admin/notify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "teste" }),
+    });
+    assert.equal(adminUnauth.status, 401);
   } finally {
     await srv.close();
   }

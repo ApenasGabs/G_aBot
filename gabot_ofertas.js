@@ -108,6 +108,7 @@ async function main() {
       port: BOT_CONFIG.healthPort,
       host: BOT_CONFIG.healthHost,
       webhookSecret: BOT_CONFIG.webhookSecret,
+      qrSecret: BOT_CONFIG.qrToken,
       getQrState: getPendingQr,
       checkDatabase: () => {
         const row = db.prepare("SELECT 1 AS ok").get();
