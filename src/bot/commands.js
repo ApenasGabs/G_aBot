@@ -117,19 +117,44 @@ const RECENCY_LEGEND_LINES = [
   "⏰ < 2h | 🕐 < 6h | 📅 < 24h | 🧊 >= 24h",
 ];
 
-const buildUniqueCouponLines = (coupons, calculateRecencyEmoji, detectStoreFromText) => {
+const UNKNOWN_STORE_NAMES = new Set(["loja nao identificada", "desconhecido"]);
+
+const isIdentifiedStoreName = (storeName) => {
+  const cleaned = String(storeName || "").trim();
+  if (!cleaned) return false;
+  return !UNKNOWN_STORE_NAMES.has(cleaned.toLowerCase());
+};
+
+const resolveCouponStore = (coupon, detectStoreFromText) => {
+  const persistedStore = String(coupon.store_name || "").trim();
+  if (isIdentifiedStoreName(persistedStore)) {
+    return persistedStore;
+  }
+
+  const detectedStore = detectStoreFromText(coupon.message_text || "", coupon.group_name || "");
+  return isIdentifiedStoreName(detectedStore) ? detectedStore : null;
+};
+
+const buildUniqueCouponLines = (
+  coupons,
+  calculateRecencyEmoji,
+  detectStoreFromText,
+  maxLines = Infinity
+) => {
   const seenCodes = new Set();
   const lines = [];
 
   for (const coupon of coupons) {
+    if (lines.length >= maxLines) break;
+
     const rawCode = String(coupon.code || "").trim();
     if (!rawCode) continue;
 
     const normalizedCode = rawCode.toUpperCase();
     if (seenCodes.has(normalizedCode)) continue;
 
-    const store = detectStoreFromText(coupon.message_text || "", coupon.group_name || "");
-    if (store === "Loja nao identificada") continue;
+    const store = resolveCouponStore(coupon, detectStoreFromText);
+    if (!store) continue;
 
     const emoji = calculateRecencyEmoji(Number(coupon.last_seen_timestamp));
     lines.push(`${emoji} ${normalizedCode} | ${store}`);
@@ -732,7 +757,7 @@ export const handlePrivateCommand = async ({
 
   // Comandos de cupom
   if (command === "/cupons") {
-    const recentCoupons = repo.listRecentCoupons(15);
+    const recentCoupons = repo.listRecentCoupons(30);
     if (recentCoupons.length === 0) {
       await reply("Nenhum cupom recente disponivel no momento.");
       return;
@@ -745,7 +770,8 @@ export const handlePrivateCommand = async ({
     const lines = buildUniqueCouponLines(
       recentCoupons,
       calculateRecencyEmoji,
-      detectStoreFromText
+      detectStoreFromText,
+      15
     );
 
     if (lines.length === 0) {

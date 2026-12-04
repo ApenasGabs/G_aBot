@@ -337,6 +337,8 @@ export function createRepo(db) {
         MAX(CASE WHEN store_name != 'Loja nao identificada' AND store_name != 'Desconhecido' THEN store_name END),
         'Loja nao identificada'
       ) as store_name,
+      MAX(message_text) as message_text,
+      MAX(group_name) as group_name,
       SUM(mention_count) as mention_count,
       MAX(strftime('%s', last_seen_at)) * 1000 as last_seen_timestamp,
       MIN(strftime('%s', first_seen_at)) * 1000 as first_seen_timestamp
