@@ -100,6 +100,12 @@ export function setupDatabase(db) {
       data TEXT NOT NULL,
       PRIMARY KEY (type, key_id)
     );
+
+    CREATE TABLE IF NOT EXISTS wa_runtime_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
   `);
 
   const userColumns = db.prepare("PRAGMA table_info(users)").all();

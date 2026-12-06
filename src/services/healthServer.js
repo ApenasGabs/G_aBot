@@ -197,6 +197,11 @@ const formatDisplayTimestamp = (iso) => {
  *   loggedOut?: boolean,
  *   paused?: boolean,
  *   needsManualReset?: boolean,
+ *   inCooldown?: boolean,
+ *   cooldownAttempt?: number,
+ *   nextRetryAt?: string | null,
+ *   waVersion?: string | null,
+ *   waVersionSource?: string | null,
  *   isResetting?: boolean,
  *   connectedJid?: string | null,
  *   failedReconnectAttempts?: number,
@@ -216,7 +221,11 @@ export const buildQrPage = (qrState, wpp, token) => {
   const loggedOut = Boolean(state.loggedOut);
   const paused = Boolean(state.paused);
   const needsManualReset = Boolean(state.needsManualReset);
+  const inCooldown = Boolean(state.inCooldown);
   const isResetting = Boolean(state.isResetting);
+  const nextRetryAt = state.nextRetryAt || null;
+  const waVersion = state.waVersion ? String(state.waVersion) : "";
+  const waVersionSource = state.waVersionSource ? String(state.waVersionSource) : "";
   const failedAttempts = Number.isFinite(Number(state.failedReconnectAttempts))
     ? Math.max(0, Number(state.failedReconnectAttempts))
     : 0;
@@ -251,6 +260,9 @@ export const buildQrPage = (qrState, wpp, token) => {
   } else if (paused || needsManualReset) {
     badgeClass = "badge-danger";
     badgeText = "⚠️ Reconexão automática pausada";
+  } else if (inCooldown) {
+    badgeClass = "badge-warn";
+    badgeText = "⏳ Em cooldown — reconexão automática ativa";
   }
 
   let qrSection;
@@ -267,6 +279,8 @@ export const buildQrPage = (qrState, wpp, token) => {
     ].join("\n");
   } else if (paused || needsManualReset || loggedOut) {
     qrSection = `<p class="status-note">⏳ Aguardando QR Code — a reconexão automática foi pausada para manter esta tela acessível. Clique em <strong>Apagar sessão antiga e gerar novo QR</strong> ou tente reconectar abaixo.</p>`;
+  } else if (inCooldown) {
+    qrSection = `<p class="status-note">⏳ Reconexão automática em modo cooldown${nextRetryAt ? ` (próxima tentativa prevista para <strong>${escapeHtml(formatDisplayTimestamp(nextRetryAt))}</strong>)` : ""}. Você pode aguardar ou clicar em <strong>Tentar reconectar</strong> agora.</p>`;
   } else {
     qrSection = `<p class="status-note">⏳ Aguardando QR Code... (se já existir sessão salva, o bot tenta reconectar sem QR)</p>`;
   }
@@ -360,6 +374,8 @@ img{display:block;margin:0 auto;background:#fff;padding:8px;border-radius:8px;ma
         <span class="diag-value">${escapeHtml(disconnectSummary)}</span>
       </div>
       ${lastDisconnectAt ? `<div class="diag-row"><span class="diag-label">Horário da última queda:</span><span class="diag-value">${escapeHtml(formatDisplayTimestamp(lastDisconnectAt))}</span></div>` : ""}
+      ${nextRetryAt && !connected ? `<div class="diag-row"><span class="diag-label">Próxima tentativa automática:</span><span class="diag-value">${escapeHtml(formatDisplayTimestamp(nextRetryAt))}</span></div>` : ""}
+      ${waVersion ? `<div class="diag-row"><span class="diag-label">Versão WA:</span><span class="diag-value">${escapeHtml(waVersionSource ? `${waVersion} (${waVersionSource})` : waVersion)}</span></div>` : ""}
       ${state.lastConnectedAt ? `<div class="diag-row"><span class="diag-label">Última conexão OK:</span><span class="diag-value">${escapeHtml(formatDisplayTimestamp(state.lastConnectedAt))}</span></div>` : ""}
     </section>
     <div class="actions">
@@ -515,6 +531,11 @@ export function startHealthAndAdminServer({
     loggedOut: false,
     paused: false,
     needsManualReset: false,
+    inCooldown: false,
+    cooldownAttempt: 0,
+    nextRetryAt: null,
+    waVersion: null,
+    waVersionSource: null,
     isResetting: false,
     reconnectAttempt: 0,
     failedReconnectAttempts: 0,
@@ -701,6 +722,11 @@ export function startHealthAndAdminServer({
             loggedOut: wppLoggedOut,
             paused: Boolean(wpp.paused),
             needsManualReset: Boolean(wpp.needsManualReset),
+            inCooldown: Boolean(wpp.inCooldown),
+            cooldownAttempt: wpp.cooldownAttempt ?? 0,
+            nextRetryAt: wpp.nextRetryAt ?? null,
+            waVersion: wpp.waVersion ?? null,
+            waVersionSource: wpp.waVersionSource ?? null,
             isResetting: Boolean(wpp.isResetting),
             reconnectAttempt: wpp.reconnectAttempt ?? 0,
             failedReconnectAttempts: wpp.failedReconnectAttempts ?? 0,

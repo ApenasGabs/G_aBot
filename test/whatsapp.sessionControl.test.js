@@ -36,11 +36,14 @@ const createFakeTimers = () => {
     return true;
   };
 
+  const peekDelays = () => Array.from(scheduled.values()).map((entry) => entry.delay);
+
   return {
     scheduled,
     setTimeoutFn,
     clearTimeoutFn,
     runNext,
+    peekDelays,
     pendingCount: () => scheduled.size,
   };
 };
@@ -247,11 +250,17 @@ test("race condition: socket e timer obsoletos (epoch N) sao ignorados apos rese
   }
 });
 
-test("loop de 403/405 e 401 (loggedOut) pausam reconexao automatica sem matar o processo", async () => {
+test("erros transitorios (403/405/500) entram em cooldown continuo sem pausar eternamente, e 401 (loggedOut) pausa limpando sessao", async () => {
   clearPendingQr();
   const db = createTestDb();
   const timers = createFakeTimers();
   const sockets = [];
+  const recordedDelays = [];
+
+  const capturingSetTimeout = (fn, delay) => {
+    recordedDelays.push(delay);
+    return timers.setTimeoutFn(fn, delay);
+  };
 
   const controller = await initWhatsappBot({
     db,
@@ -264,46 +273,156 @@ test("loop de 403/405 e 401 (loggedOut) pausam reconexao automatica sem matar o 
       sockets.push(sock);
       return sock;
     },
-    fetchVersion: async () => ({ version: [2, 3000, 100000] }),
+    fetchVersion: async () => ({ version: [2, 3000, 1057583332], isLatest: true }),
     onQrGenerated: () => {},
-    setTimeoutFn: timers.setTimeoutFn,
+    setTimeoutFn: capturingSetTimeout,
     clearTimeoutFn: timers.clearTimeoutFn,
     startupWaitMs: 0,
     maxRecentDisconnects: 3,
+    cooldownDelaysMs: [60_000, 120_000, 300_000, 600_000],
+    cooldownJitterRatio: 0,
   });
 
   try {
-    // 3 falhas consecutivas de 403 -> pausa automatica (nao encerra processo)
+    // 1a e 2a falhas: backoff normal (5s, 10s)
     sockets[0].emit("connection.update", makeCloseEvent(403, "Forbidden 1"));
+    assert.equal(controller.getSessionStatus().inCooldown, false);
+    assert.equal(controller.getSessionStatus().paused, false);
+    assert.ok(controller.getSessionStatus().nextRetryAt);
+    assert.equal(recordedDelays[0], 5_000);
+
     await timers.runNext();
-    sockets[1].emit("connection.update", makeCloseEvent(403, "Forbidden 2"));
+    sockets[1].emit("connection.update", makeCloseEvent(405, "Rejected 2"));
+    assert.equal(controller.getSessionStatus().inCooldown, false);
+    assert.equal(recordedDelays[1], 10_000);
+
+    // 3a falha em 3min: entra em cooldown continuo (60s) em vez de pausar para sempre
     await timers.runNext();
-    sockets[2].emit("connection.update", makeCloseEvent(403, "Forbidden 3"));
+    sockets[2].emit("connection.update", makeCloseEvent(405, "Rejected 3"));
 
     let status = controller.getSessionStatus();
-    assert.equal(status.paused, true);
-    assert.equal(status.needsManualReset, true);
+    assert.equal(status.paused, false);
+    assert.equal(status.needsManualReset, false);
+    assert.equal(status.inCooldown, true);
+    assert.equal(status.cooldownAttempt, 1);
+    assert.ok(status.nextRetryAt);
     assert.equal(status.failedReconnectAttempts, 3);
-    assert.equal(status.lastDisconnectCode, 403);
-    assert.equal(timers.pendingCount(), 0);
+    assert.equal(status.lastDisconnectCode, 405);
+    assert.equal(timers.pendingCount(), 1);
+    assert.equal(recordedDelays[2], 60_000);
 
-    // Reconexao manual retoma tentativas
-    const recRes = await controller.reconnect();
-    assert.equal(recRes.ok, true);
-    assert.equal(sockets.length, 4);
-    assert.equal(controller.getSessionStatus().paused, false);
+    // 4a, 5a, 6a e 7a falhas: cooldown escala (120s -> 300s -> 600s -> teto 600s) sem desistir
+    await timers.runNext();
+    sockets[3].emit("connection.update", makeCloseEvent(500, "Stream Errored 4"));
+    assert.equal(controller.getSessionStatus().cooldownAttempt, 2);
+    assert.equal(recordedDelays[3], 120_000);
 
-    // 401 loggedOut limpa credenciais e pausa sem derrubar o processo
+    await timers.runNext();
+    sockets[4].emit("connection.update", makeCloseEvent(500, "Stream Errored 5"));
+    assert.equal(controller.getSessionStatus().cooldownAttempt, 3);
+    assert.equal(recordedDelays[4], 300_000);
+
+    await timers.runNext();
+    sockets[5].emit("connection.update", makeCloseEvent(500, "Stream Errored 6"));
+    assert.equal(controller.getSessionStatus().cooldownAttempt, 4);
+    assert.equal(recordedDelays[5], 600_000);
+
+    await timers.runNext();
+    sockets[6].emit("connection.update", makeCloseEvent(500, "Stream Errored 7"));
+    assert.equal(controller.getSessionStatus().cooldownAttempt, 5);
+    assert.equal(recordedDelays[6], 600_000);
+
+    // Quando o servidor volta e conecta (open), cooldown e contadores zeram completamente
+    await timers.runNext();
+    sockets[7].user = { id: "5511999998888:1@s.whatsapp.net" };
+    sockets[7].emit("connection.update", { connection: "open" });
+
+    status = controller.getSessionStatus();
+    assert.equal(status.connected, true);
+    assert.equal(status.inCooldown, false);
+    assert.equal(status.cooldownAttempt, 0);
+    assert.equal(status.nextRetryAt, null);
+    assert.equal(status.failedReconnectAttempts, 0);
+    assert.equal(status.waVersion, "2.3000.1057583332");
+
+    // 401 loggedOut continua limpando credenciais e pausando definitivamente sem derrubar processo
     db.prepare("INSERT INTO wa_auth_creds (id, data) VALUES (1, ?)").run('{"me":{"id":"old"}}');
-    sockets[3].emit("connection.update", makeCloseEvent(DisconnectReason.loggedOut, "Logged Out"));
+    sockets[7].emit("connection.update", makeCloseEvent(DisconnectReason.loggedOut, "Logged Out"));
 
     status = controller.getSessionStatus();
     assert.equal(status.loggedOut, true);
     assert.equal(status.paused, true);
     assert.equal(status.needsManualReset, true);
+    assert.equal(status.inCooldown, false);
+    assert.equal(status.nextRetryAt, null);
     assert.equal(status.lastDisconnectCode, 401);
     assert.equal(timers.pendingCount(), 0);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM wa_auth_creds").get().n, 0);
+  } finally {
+    controller.dispose();
+    db.close();
+  }
+});
+
+test("initWhatsappBot prioriza fetchWaWebVersion e usa cache persistido quando endpoints falham na reconexao", async () => {
+  clearPendingQr();
+  const db = createTestDb();
+  const timers = createFakeTimers();
+  const sockets = [];
+  const usedVersions = [];
+  let waWebCalls = 0;
+
+  const controller = await initWhatsappBot({
+    db,
+    repo: {},
+    authDir: "",
+    logsGroupsDir: "",
+    logsUsersDir: "",
+    createSocket: (opts) => {
+      usedVersions.push(opts.version);
+      const sock = createFakeSocket();
+      sockets.push(sock);
+      return sock;
+    },
+    fetchWaWebVersion: async () => {
+      waWebCalls += 1;
+      if (waWebCalls === 1) {
+        return { version: [2, 3000, 1057583332], isLatest: true };
+      }
+      return {
+        version: [2, 3000, 1035194821],
+        isLatest: false,
+        error: new Error("temporary network error"),
+      };
+    },
+    fetchBaileysVersion: async () => ({
+      version: [2, 3000, 1035194821],
+      isLatest: false,
+      error: new Error("Not Found 404"),
+    }),
+    onQrGenerated: () => {},
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    startupWaitMs: 0,
+  });
+
+  try {
+    assert.deepEqual(usedVersions[0], [2, 3000, 1057583332]);
+    assert.equal(controller.getSessionStatus().waVersion, "2.3000.1057583332");
+    assert.equal(controller.getSessionStatus().waVersionSource, "wa_web");
+
+    // Conexao abre e confirma versao boa
+    sockets[0].user = { id: "5519971271952:31@s.whatsapp.net" };
+    sockets[0].emit("connection.update", { connection: "open" });
+
+    // 50min depois ocorre Stream Errored (500) e na reconexao os dois endpoints falham
+    sockets[0].emit("connection.update", makeCloseEvent(500, "Stream Errored (ack)"));
+    await timers.runNext();
+
+    // Deve manter a versao boa em cache (2.3000.1057583332) em vez de regredir para 2.3000.1035194821
+    assert.deepEqual(usedVersions[1], [2, 3000, 1057583332]);
+    assert.equal(controller.getSessionStatus().waVersion, "2.3000.1057583332");
+    assert.equal(controller.getSessionStatus().waVersionSource, "cache");
   } finally {
     controller.dispose();
     db.close();

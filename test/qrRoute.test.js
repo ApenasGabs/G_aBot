@@ -124,12 +124,36 @@ test("buildQrPage exibe contador de falhas, motivo da desconexao, botoes de acao
       connected: true,
       connectedJid: '5511999998888:12@s.whatsapp.net',
       failedReconnectAttempts: 0,
+      waVersion: "2.3000.1057583332",
+      waVersionSource: "wa_web",
     },
     "",
   );
   assert.match(connectedHtml, /5511999998888/);
   assert.match(connectedHtml, /Desconectar \/ Trocar número/);
+  assert.match(connectedHtml, /Versão WA:/);
+  assert.match(connectedHtml, /2\.3000\.1057583332 \(wa_web\)/);
   assert.doesNotMatch(connectedHtml, /Tentar reconectar/);
+
+  const cooldownHtml = buildQrPage(
+    { qr: null, updatedAt: null },
+    {
+      connected: false,
+      paused: false,
+      inCooldown: true,
+      cooldownAttempt: 2,
+      nextRetryAt: "2026-12-06T03:30:00.000Z",
+      waVersion: "2.3000.1057583332",
+      waVersionSource: '<img src=x onerror=alert(1)>',
+      failedReconnectAttempts: 4,
+      lastDisconnectCode: 405,
+    },
+    "",
+  );
+  assert.match(cooldownHtml, /Em cooldown — reconexão automática ativa/);
+  assert.match(cooldownHtml, /Próxima tentativa automática:/);
+  assert.match(cooldownHtml, /Tentar reconectar/);
+  assert.doesNotMatch(cooldownHtml, /<img src=x onerror=alert\(1\)>/);
 });
 
 test("POST /api/whatsapp/reset-session e /reconnect respeitam segredo, bloqueiam concorrencia (409) e atualizam /readyz", async () => {
