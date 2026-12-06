@@ -1,9 +1,11 @@
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   WAMessageStubType,
 } from "@whiskeysockets/baileys";
 import { clearSqliteAuthState, useSqliteAuthState } from "./sqliteAuthState.js";
+import { createWaVersionResolver, formatWaVersion } from "./waVersionResolver.js";
 import { createBaileysLogger } from "./baileysLogger.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,6 +35,8 @@ const baileysLogger = createBaileysLogger({ level: "warn" });
 const RECONNECT_BASE_DELAY_MS = 5000;
 const RECONNECT_MAX_DELAY_MS = 120000;
 const FAST_RECONNECT_DELAY_MS = 2000;
+const COOLDOWN_DELAYS_MS = [60_000, 120_000, 300_000, 600_000];
+const COOLDOWN_JITTER_RATIO = 0.1;
 const CIPHERTEXT_STUB_TYPE = WAMessageStubType?.CIPHERTEXT ?? 2;
 const PRIVATE_CIPHERTEXT_MAX_AGE_SECONDS = 120;
 const PRIVATE_CIPHERTEXT_COOLDOWN_MS = 5 * 60 * 1000;
@@ -187,6 +191,38 @@ const getReconnectDelay = (attempt) => {
 };
 
 /**
+ * Calcula delay de cooldown progressivo (ex: 1min -> 2min -> 5min -> teto 10min)
+ * com jitter positivo opcional para evitar thundering herd.
+ *
+ * @param {number} cooldownIndex - Indice 0-based do ciclo de cooldown
+ * @param {number[]} delaysMs - Tabela de delays em ms
+ * @param {number} jitterRatio - Fracao de jitter (0..0.5)
+ * @param {() => number} randomFn - Gerador [0, 1)
+ * @returns {number} Delay em ms
+ */
+const getCooldownDelay = (
+  cooldownIndex,
+  delaysMs = COOLDOWN_DELAYS_MS,
+  jitterRatio = COOLDOWN_JITTER_RATIO,
+  randomFn = Math.random,
+) => {
+  const validDelays = Array.isArray(delaysMs)
+    ? delaysMs.filter((value) => Number.isFinite(value) && value >= 0)
+    : [];
+  const schedule = validDelays.length > 0 ? validDelays : COOLDOWN_DELAYS_MS;
+  const idx = Math.max(0, Math.min(cooldownIndex, schedule.length - 1));
+  const baseDelay = schedule[idx];
+  const clampedRatio = Number.isFinite(jitterRatio)
+    ? Math.max(0, Math.min(jitterRatio, 0.5))
+    : 0;
+  const rawRandom = typeof randomFn === "function" ? Number(randomFn()) : 0;
+  const clampedRandom = Number.isFinite(rawRandom)
+    ? Math.max(0, Math.min(rawRandom, 1))
+    : 0;
+  return baseDelay + Math.round(baseDelay * clampedRatio * clampedRandom);
+};
+
+/**
  * Mapeia status code do Baileys para descrição legível
  *
  * @param {number} code - Status code
@@ -218,7 +254,9 @@ export async function initWhatsappBot({
   logsGroupsDir,
   logsUsersDir,
   createSocket = makeWASocket,
-  fetchVersion = fetchLatestBaileysVersion,
+  fetchVersion = null,
+  fetchWaWebVersion = fetchLatestWaWebVersion,
+  fetchBaileysVersion = fetchLatestBaileysVersion,
   authStateFactory = useSqliteAuthState,
   clearAuthState = clearSqliteAuthState,
   onQrGenerated = (qr) => qrcode.generate(qr, { small: true }),
@@ -227,6 +265,9 @@ export async function initWhatsappBot({
   startupWaitMs = 30000,
   maxRecentDisconnects = 3,
   recentDisconnectWindowMs = 180000,
+  cooldownDelaysMs = COOLDOWN_DELAYS_MS,
+  cooldownJitterRatio = COOLDOWN_JITTER_RATIO,
+  randomFn = Math.random,
   onControllerReady = null,
 }) {
   let client = null;
@@ -237,6 +278,14 @@ export async function initWhatsappBot({
   let isResetting = false;
   let disposed = false;
 
+  const versionResolver = createWaVersionResolver({
+    db,
+    fetchWaWebVersion,
+    fetchBaileysVersion,
+    legacyFetchVersion: fetchVersion,
+    logger: (message) => connLog(message),
+  });
+
   const sommelierLimiter = createRateLimiter({
     max: SOMMELIER_CONFIG.rateLimitMax,
     windowMs: SOMMELIER_CONFIG.rateLimitWindowMs,
@@ -245,6 +294,11 @@ export async function initWhatsappBot({
   let loggedOut = false;
   let paused = false;
   let needsManualReset = false;
+  let inCooldown = false;
+  let cooldownAttempt = 0;
+  let nextRetryAt = null;
+  let waVersion = null;
+  let waVersionSource = null;
   let reconnectAttempt = 0;
   let failedReconnectAttempts = 0;
   let lastConnectedAt = null;
@@ -262,6 +316,7 @@ export async function initWhatsappBot({
       clearTimeoutFn(reconnectTimer);
       reconnectTimer = null;
     }
+    nextRetryAt = null;
     if (adminNotifyTimer !== null) {
       clearTimeoutFn(adminNotifyTimer);
       adminNotifyTimer = null;
@@ -319,6 +374,11 @@ export async function initWhatsappBot({
       loggedOut,
       paused,
       needsManualReset,
+      inCooldown,
+      cooldownAttempt,
+      nextRetryAt,
+      waVersion,
+      waVersionSource,
       isResetting,
       operationInFlight,
       connectionEpoch,
@@ -347,36 +407,59 @@ export async function initWhatsappBot({
       disconnectTimestamps.shift();
     }
 
-    if (disconnectTimestamps.length >= maxRecentDisconnects) {
-      paused = true;
-      needsManualReset = true;
-      cancelTimers();
-      connLog(
-        `⚠️ Loop de falhas de conexão detectado (${disconnectTimestamps.length} falhas em ${Math.round(recentDisconnectWindowMs / 60000)}min). Reconexão automática pausada para manter /qr acessível. Use /qr para reconectar ou resetar a sessão.`,
-      );
-      return;
-    }
-
+    const shouldUseCooldown = inCooldown || disconnectTimestamps.length >= maxRecentDisconnects;
     let delay;
-    if (statusCode === DisconnectReason.connectionLost || statusCode === DisconnectReason.timedOut) {
-      delay = FAST_RECONNECT_DELAY_MS;
-    } else if (statusCode === DisconnectReason.restartRequired) {
-      delay = getReconnectDelay(Math.min(reconnectAttempt, 2));
-      connLog("Restart obrigatório detectado. Auth será recarregado na próxima tentativa.");
-    } else if (statusCode === DisconnectReason.connectionReplaced) {
-      delay = getReconnectDelay(3);
-      connLog("Conexão substituída por outro dispositivo. Aguardando antes de reconectar.");
+
+    if (shouldUseCooldown) {
+      const enteringCooldown = !inCooldown;
+      inCooldown = true;
+      paused = false;
+      needsManualReset = false;
+      delay = getCooldownDelay(
+        cooldownAttempt,
+        cooldownDelaysMs,
+        cooldownJitterRatio,
+        randomFn,
+      );
+      cooldownAttempt += 1;
+      reconnectAttempt += 1;
+      nextRetryAt = new Date(now + delay).toISOString();
+
+      if (enteringCooldown) {
+        connLog(
+          `⚠️ Rajada de falhas detectada (${disconnectTimestamps.length} falhas em ${Math.round(recentDisconnectWindowMs / 60000)}min). Entrando em cooldown (ciclo ${cooldownAttempt}): próxima tentativa automática em ${(delay / 1000).toFixed(0)}s (página /qr continua acessível).`,
+        );
+      } else {
+        connLog(
+          `⏳ Cooldown ativo (ciclo ${cooldownAttempt}) — próxima tentativa automática em ${(delay / 1000).toFixed(0)}s (página /qr continua acessível).`,
+        );
+      }
     } else {
-      delay = getReconnectDelay(reconnectAttempt);
+      if (statusCode === DisconnectReason.connectionLost || statusCode === DisconnectReason.timedOut) {
+        delay = FAST_RECONNECT_DELAY_MS;
+      } else if (statusCode === DisconnectReason.restartRequired) {
+        delay = getReconnectDelay(Math.min(reconnectAttempt, 2));
+        connLog("Restart obrigatório detectado. Auth será recarregado na próxima tentativa.");
+      } else if (statusCode === DisconnectReason.connectionReplaced) {
+        delay = getReconnectDelay(3);
+        connLog("Conexão substituída por outro dispositivo. Aguardando antes de reconectar.");
+      } else {
+        delay = getReconnectDelay(reconnectAttempt);
+      }
+
+      connLog(`Reconectando em ${(delay / 1000).toFixed(0)}s... (tentativa ${reconnectAttempt + 1})`);
+      reconnectAttempt += 1;
+      nextRetryAt = new Date(now + delay).toISOString();
     }
 
-    connLog(`Reconectando em ${(delay / 1000).toFixed(0)}s... (tentativa ${reconnectAttempt + 1})`);
-    reconnectAttempt += 1;
     const scheduledEpoch = myEpoch;
     reconnectTimer = setTimeoutFn(() => {
       reconnectTimer = null;
-      if (disposed || scheduledEpoch !== connectionEpoch) return;
-      void connect();
+      nextRetryAt = null;
+      if (disposed || scheduledEpoch !== connectionEpoch) return undefined;
+      return connect().catch((err) => {
+        connLog(`Erro inesperado na reconexão agendada: ${err?.message || err}`);
+      });
     }, delay);
   };
 
@@ -394,13 +477,17 @@ export async function initWhatsappBot({
 
     let authResult;
     let version;
+    let resolvedVersionSource = null;
     try {
       authResult = await authStateFactory(db);
       if (disposed || myEpoch !== connectionEpoch) return { ok: false, stale: true };
 
-      const versionInfo = await fetchVersion();
+      const versionInfo = await versionResolver.resolve();
       if (disposed || myEpoch !== connectionEpoch) return { ok: false, stale: true };
       version = versionInfo.version;
+      resolvedVersionSource = versionInfo.source || null;
+      waVersion = formatWaVersion(version);
+      waVersionSource = resolvedVersionSource;
     } catch (err) {
       if (disposed || myEpoch !== connectionEpoch) return { ok: false, stale: true };
       failedReconnectAttempts += 1;
@@ -414,7 +501,9 @@ export async function initWhatsappBot({
 
     const { state, saveCreds, clearState } = authResult;
 
-    connLog(`Iniciando conexão (epoch ${myEpoch}, tentativa ${reconnectAttempt + 1}, versão WA: ${version.join(".")})`);
+    connLog(
+      `Iniciando conexão (epoch ${myEpoch}, tentativa ${reconnectAttempt + 1}, versão WA: ${version.join(".")}${resolvedVersionSource ? ` [${resolvedVersionSource}]` : ""})`,
+    );
 
     const sock = createSocket({
       auth: state,
@@ -492,6 +581,9 @@ export async function initWhatsappBot({
         loggedOut = false;
         paused = false;
         needsManualReset = false;
+        inCooldown = false;
+        cooldownAttempt = 0;
+        nextRetryAt = null;
         isResetting = false;
         reconnectAttempt = 0;
         failedReconnectAttempts = 0;
@@ -500,6 +592,7 @@ export async function initWhatsappBot({
         lastDisconnectCode = null;
         lastDisconnectReason = null;
         connectedJid = sock.user?.id || state.creds.me?.id || null;
+        versionResolver.rememberConfirmedVersion(version);
         clearPendingQr();
         connLog("✅ Conexão estabelecida com sucesso");
 
@@ -576,6 +669,8 @@ export async function initWhatsappBot({
         } else {
           paused = true;
           needsManualReset = true;
+          inCooldown = false;
+          cooldownAttempt = 0;
           cancelTimers();
           connLog("❌ Sessão deslogada pelo WhatsApp (401). Limpando credenciais e pausando reconexão automática para manter /qr acessível.");
           clearState();
@@ -1049,6 +1144,8 @@ export async function initWhatsappBot({
       loggedOut = false;
       paused = false;
       needsManualReset = false;
+      inCooldown = false;
+      cooldownAttempt = 0;
       reconnectAttempt = 0;
       failedReconnectAttempts = 0;
       disconnectTimestamps.length = 0;
@@ -1129,6 +1226,8 @@ export async function initWhatsappBot({
       clearPendingQr();
       paused = false;
       needsManualReset = false;
+      inCooldown = false;
+      cooldownAttempt = 0;
       loggedOut = false;
       reconnectAttempt = 0;
       disconnectTimestamps.length = 0;
@@ -1256,7 +1355,7 @@ export async function initWhatsappBot({
 
   await connect();
 
-  if (ready || paused || loggedOut || disposed || startupWaitMs <= 0) {
+  if (ready || paused || inCooldown || loggedOut || disposed || startupWaitMs <= 0) {
     return botController;
   }
 
@@ -1264,7 +1363,7 @@ export async function initWhatsappBot({
   return new Promise((resolve) => {
     resolveStartup = resolve;
     startupInterval = setInterval(() => {
-      if ((ready && client) || paused || loggedOut || disposed) {
+      if ((ready && client) || paused || inCooldown || loggedOut || disposed) {
         clearInterval(startupInterval);
         startupInterval = null;
         if (startupTimeout) {
