@@ -587,7 +587,7 @@ const extractGithubLoginFromReply = (text) => {
   const trimmed = String(text || "").trim();
   if (!trimmed || trimmed.startsWith("!")) return { kind: "ignore" };
 
-  const urlMatch = trimmed.match(/(?:https?:\/\/)?(?:www\.)?github\.com\/([^\s/?#]+)/i);
+  const urlMatch = trimmed.match(/(?:^|\s)(?:https?:\/\/)?(?:www\.)?github\.com\/([^\s/?#]+)\/?(?=$|\s|[.,;!?])/i);
   if (urlMatch) {
     const login = normalizeGithubLogin(urlMatch[1]);
     return login ? { kind: "login", login } : { kind: "invalid" };

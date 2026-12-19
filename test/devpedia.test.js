@@ -572,11 +572,13 @@ test("awaiting_github ignora conversa comum/telefone, extrai @usuario de frases 
   flow.offerFromEvaluation(payload, { chatId: GROUP, requesterJid: USER });
   await flow.handleMessage({ chatId: GROUP, authorId: USER, text: "sim", reply });
 
-  // Frase comum e telefone nao devem salvar lixo nem publicar
+  // Frase comum, telefone e link de repositorio (dono/repo) nao devem salvar lixo nem publicar
   const ignored1 = await flow.handleMessage({ chatId: GROUP, authorId: USER, text: "opa ja mando aqui", reply });
   assert.equal(ignored1.handled, false);
   const ignored2 = await flow.handleMessage({ chatId: GROUP, authorId: USER, text: "5511988887777", reply });
   assert.equal(ignored2.handled, false);
+  const ignored3 = await flow.handleMessage({ chatId: GROUP, authorId: USER, text: "https://github.com/vercel/next.js", reply });
+  assert.equal(ignored3.handled, false);
   assert.equal(userStore.get(USER), null);
   assert.equal(published.length, 0);
 
