@@ -123,8 +123,10 @@ test("rota /api/sommelier/result valida assinatura, destino e entrega", async ()
       return { ok: true };
     },
   });
+  let jobSeq = 0;
+  // Cada job real tem um UUID proprio; sem isso as chamadas seriam tratadas como reentregas (dedupe).
   const post = (payload, { signWith = SECRET, raw } = {}) => {
-    const body = raw ?? JSON.stringify(payload);
+    const body = raw ?? JSON.stringify({ id: `job-${++jobSeq}`, ...payload });
     const signature = `sha256=${createHmac("sha256", signWith).update(body).digest("hex")}`;
     return fetch(`http://127.0.0.1:${srv.port}/api/sommelier/result`, {
       method: "POST",

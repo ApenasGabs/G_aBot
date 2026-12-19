@@ -1,4 +1,4 @@
-import { buildResultText, verifySommelierSignature, verifyTicket } from "./sommelier.js";
+import { buildResultText, createDeliveryDeduper, deliveryKey, verifySommelierSignature, verifyTicket } from "./sommelier.js";
 import crypto from "node:crypto";
 import http from "node:http";
 import { renderQrPng } from "./qrState.js";
@@ -561,6 +561,7 @@ export function startHealthAndAdminServer({
   sendSommelierResult = async () => ({ ok: false, error: "not_initialized" }),
   sommelierConfig = null,
   onSommelierResult = null,
+  sommelierDeliveries = createDeliveryDeduper(),
   getQrState = () => ({ qr: null, updatedAt: null }),
   supabaseConfigured = false,
 } = {}) {
@@ -924,21 +925,27 @@ export function startHealthAndAdminServer({
         participant: typeof meta.requester === "string" ? meta.requester : undefined,
         text: typeof meta.quotedText === "string" ? meta.quotedText : "",
       };
-      try {
-        const result = await sendSommelierResult(chatId, buildResultText(payload), quoted);
-        if (!result || result.ok === false) {
-          return sendJson(res, 503, { ok: false, error: result?.error || "Cliente WhatsApp indisponivel." });
+      // Chave calculada so apos assinatura + ticket validos: payload forjado nao envenena o dedupe.
+      // A funcao nunca lanca: reentregas que aguardam a entrega em andamento recebem o mesmo status.
+      const { duplicate, result: outcome } = await sommelierDeliveries.run(deliveryKey(payload, chatId, messageId), async () => {
+        try {
+          const sent = await sendSommelierResult(chatId, buildResultText(payload), quoted);
+          if (!sent || sent.ok === false) {
+            return { ok: false, status: 503, error: sent?.error || "Cliente WhatsApp indisponivel." };
+          }
+        } catch (err) {
+          return { ok: false, status: 502, error: err instanceof Error ? err.message : String(err) };
         }
         if (typeof onSommelierResult === "function") {
-          // Pos-entrega e nao bloqueante: falhas aqui (ex.: GitHub) nunca afetam a resposta do webhook.
+          // Pos-entrega, uma unica vez por job e nao bloqueante: falhas aqui (ex.: GitHub) nunca afetam a resposta.
           void Promise.resolve()
             .then(() => onSommelierResult(payload, { chatId, quoted }))
             .catch((err) => console.warn("[Sommelier] Pos-processamento falhou:", err?.message || err));
         }
-        return sendJson(res, 200, { ok: true, delivered: true });
-      } catch (err) {
-        return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) });
-      }
+        return { ok: true, status: 200 };
+      });
+      if (!outcome.ok) return sendJson(res, outcome.status, { ok: false, error: outcome.error });
+      return sendJson(res, 200, duplicate ? { ok: true, delivered: true, duplicate: true } : { ok: true, delivered: true });
     }
 
     return sendJson(res, 404, { error: "Not Found" });

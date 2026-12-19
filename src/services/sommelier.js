@@ -166,3 +166,50 @@ export const buildResultText = (payload) => {
   const reason = typeof payload?.error === "string" && payload.error ? payload.error : "erro desconhecido";
   return `❌ Nao consegui avaliar ${payload?.url || "esse link"}: ${reason.slice(0, 300)}`;
 };
+
+/** Chave de dedupe de uma entrega: `id` do job (UUID estavel entre tentativas) ou chatId|messageId|url. */
+export const deliveryKey = (payload, chatId, messageId) => {
+  const id = typeof payload?.id === "string" ? payload.id.trim() : "";
+  if (id) return `job:${id.slice(0, 100)}`;
+  return `msg:${chatId}|${messageId}|${String(payload?.url || "").slice(0, 300)}`;
+};
+
+/**
+ * Deduplica reentregas do webhook do tool-sommelier (ate 3 tentativas, timeout de 10s).
+ * - Em andamento: a reentrega aguarda a MESMA entrega e recebe o mesmo resultado.
+ * - Sucesso (`ok: true`): memorizado por `ttlMs` (teto `max`, descarta os mais antigos).
+ * - Falha: esquecida, para a proxima tentativa entregar de novo (nenhum veredito perdido).
+ * `run(key, fn)` -> { duplicate, result }, onde `result` e o retorno de `fn()`.
+ */
+export const createDeliveryDeduper = ({ ttlMs = 60 * 60 * 1000, max = 1000, now = () => Date.now() } = {}) => {
+  const inflight = new Map(); // key -> Promise<result>
+  const delivered = new Map(); // key -> { result, at } (ordem de insercao = mais antigo primeiro)
+
+  const prune = () => {
+    const cutoff = now() - ttlMs;
+    for (const [key, entry] of delivered) {
+      // `< max` abre espaco para a insercao seguinte: o mapa nunca passa de `max`.
+      if (entry.at > cutoff && delivered.size < max) break;
+      delivered.delete(key);
+    }
+  };
+
+  const run = async (key, fn) => {
+    prune();
+    const done = delivered.get(key);
+    if (done) return { duplicate: true, result: done.result };
+    if (inflight.has(key)) return { duplicate: true, result: await inflight.get(key) };
+
+    const task = Promise.resolve()
+      .then(fn)
+      .then((result) => {
+        if (result?.ok) delivered.set(key, { result, at: now() });
+        return result;
+      })
+      .finally(() => inflight.delete(key));
+    inflight.set(key, task);
+    return { duplicate: false, result: await task };
+  };
+
+  return { run, size: () => delivered.size };
+};
