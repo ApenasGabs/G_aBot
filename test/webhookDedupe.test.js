@@ -86,12 +86,14 @@ test("rota: reentrega do mesmo job durante envio lento gera uma unica mensagem e
   const sent = [];
   const hooks = [];
   let gate = deferred();
+  const sendStarted = deferred();
   let online = true;
   const srv = await startHealthAndAdminServer({
     port: 0,
     host: "127.0.0.1",
     sommelierConfig,
     sendSommelierResult: async (chatId, text) => {
+      sendStarted.resolve();
       await gate.promise;
       if (!online) return { ok: false, error: "offline" };
       sent.push({ chatId, text });
@@ -114,8 +116,9 @@ test("rota: reentrega do mesmo job durante envio lento gera uma unica mensagem e
     // 1ª entrega fica presa no envio; a reentrega (retry do sommelier) chega antes de terminar.
     const job = { id: "job-A", status: "done", text: "🍷 veredito", metadata: meta };
     const first = post(job);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await sendStarted.promise; // a 1a entrega esta de fato presa no envio
     const retry = post(job);
+    // Nao ha como observar a reentrega entrar no deduper; uma folga curta garante que ela chegou antes de liberar.
     await new Promise((resolve) => setTimeout(resolve, 50));
     gate.resolve();
     const [r1, r2] = await Promise.all([first, retry]);
@@ -129,7 +132,7 @@ test("rota: reentrega do mesmo job durante envio lento gera uma unica mensagem e
     assert.equal(sent.length, 1);
     assert.deepEqual(hooks, ["job-A"]);
 
-    // Payload forjado com o mesmo id e um job novo nao interferem.
+    // Assinatura invalida para um job ainda nao entregue (job-B) nao o marca como entregue.
     assert.equal((await post({ id: "job-B", status: "done", text: "x", metadata: meta }, "wrong")).status, 401);
     // Falha nao e memorizada: a proxima tentativa entrega.
     online = false;
@@ -142,6 +145,96 @@ test("rota: reentrega do mesmo job durante envio lento gera uma unica mensagem e
     await tick();
     assert.equal(sent.length, 2);
     assert.deepEqual(hooks, ["job-A", "job-B"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("deduper: entregas concorrentes terminando juntas respeitam o teto", async () => {
+  const dedupe = createDeliveryDeduper({ max: 2 });
+  const gate = deferred();
+  const slow = async () => {
+    await gate.promise;
+    return { ok: true };
+  };
+  const runs = ["a", "b", "c", "d"].map((key) => dedupe.run(key, slow));
+  gate.resolve();
+  await Promise.all(runs);
+  assert.equal(dedupe.size(), 2);
+});
+
+/** Servidor de teste + helper que assina o payload. */
+const startServer = async (options) => {
+  const srv = await startHealthAndAdminServer({ port: 0, host: "127.0.0.1", sommelierConfig, ...options });
+  const post = (payload, { signWith = SECRET } = {}) => {
+    const body = JSON.stringify(payload);
+    return fetch(`http://127.0.0.1:${srv.port}/api/sommelier/result`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sommelier-Signature": `sha256=${createHmac("sha256", signWith).update(body).digest("hex")}` },
+      body,
+    });
+  };
+  return { srv, post };
+};
+
+test("rota: envio travado estoura o timeout (503 sem memorizar) e a proxima tentativa entrega", async () => {
+  const sent = [];
+  let hang = true;
+  const { srv, post } = await startServer({
+    sommelierSendTimeoutMs: 30,
+    sendSommelierResult: async (chatId, text) => {
+      if (hang) return new Promise(() => {}); // nunca resolve
+      sent.push(text);
+      return { ok: true };
+    },
+  });
+  try {
+    const job = { id: "job-T", status: "done", text: "🍷", metadata: meta };
+    const timedOut = await post(job);
+    assert.equal(timedOut.status, 503);
+    assert.match((await timedOut.json()).error, /Timeout/);
+    hang = false;
+    const ok = await post(job);
+    assert.deepEqual(await ok.json(), { ok: true, delivered: true });
+    assert.deepEqual(sent, ["🍷"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("rota: sem id deduplica por chatId|messageId|url", async () => {
+  const sent = [];
+  const { srv, post } = await startServer({
+    sendSommelierResult: async (chatId, text) => {
+      sent.push(text);
+      return { ok: true };
+    },
+  });
+  try {
+    const base = { status: "done", text: "A", url: "https://github.com/a/b", metadata: meta };
+    assert.deepEqual(await (await post(base)).json(), { ok: true, delivered: true });
+    assert.deepEqual(await (await post(base)).json(), { ok: true, delivered: true, duplicate: true });
+    assert.deepEqual(await (await post({ ...base, text: "C", url: "https://github.com/c/d" })).json(), { ok: true, delivered: true });
+    assert.deepEqual(sent, ["A", "C"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("rota: ticket invalido com o mesmo id nao bloqueia a entrega legitima", async () => {
+  const sent = [];
+  const { srv, post } = await startServer({
+    sendSommelierResult: async (chatId, text) => {
+      sent.push(text);
+      return { ok: true };
+    },
+  });
+  try {
+    const forged = await post({ id: "job-C", status: "done", text: "forjado", metadata: { ...meta, ticket: "forjado" } });
+    assert.equal(forged.status, 403);
+    const legit = await post({ id: "job-C", status: "done", text: "legitimo", metadata: meta });
+    assert.deepEqual(await legit.json(), { ok: true, delivered: true });
+    assert.deepEqual(sent, ["legitimo"]);
   } finally {
     await srv.close();
   }

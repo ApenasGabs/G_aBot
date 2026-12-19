@@ -185,17 +185,17 @@ export const createDeliveryDeduper = ({ ttlMs = 60 * 60 * 1000, max = 1000, now 
   const inflight = new Map(); // key -> Promise<result>
   const delivered = new Map(); // key -> { result, at } (ordem de insercao = mais antigo primeiro)
 
-  const prune = () => {
+  // Remove expirados e os mais antigos ate sobrar espaco para `room` insercoes (o mapa nunca passa de `max`).
+  const prune = (room = 0) => {
     const cutoff = now() - ttlMs;
     for (const [key, entry] of delivered) {
-      // `< max` abre espaco para a insercao seguinte: o mapa nunca passa de `max`.
-      if (entry.at > cutoff && delivered.size < max) break;
+      if (entry.at > cutoff && delivered.size + room <= max) break;
       delivered.delete(key);
     }
   };
 
   const run = async (key, fn) => {
-    prune();
+    prune(1);
     const done = delivered.get(key);
     if (done) return { duplicate: true, result: done.result };
     if (inflight.has(key)) return { duplicate: true, result: await inflight.get(key) };
@@ -203,7 +203,10 @@ export const createDeliveryDeduper = ({ ttlMs = 60 * 60 * 1000, max = 1000, now 
     const task = Promise.resolve()
       .then(fn)
       .then((result) => {
-        if (result?.ok) delivered.set(key, { result, at: now() });
+        if (result?.ok) {
+          delivered.set(key, { result, at: now() });
+          prune(); // entregas concorrentes terminando juntas tambem respeitam o teto
+        }
         return result;
       })
       .finally(() => inflight.delete(key));

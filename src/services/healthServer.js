@@ -562,6 +562,7 @@ export function startHealthAndAdminServer({
   sommelierConfig = null,
   onSommelierResult = null,
   sommelierDeliveries = createDeliveryDeduper(),
+  sommelierSendTimeoutMs = 20000,
   getQrState = () => ({ qr: null, updatedAt: null }),
   supabaseConfigured = false,
 } = {}) {
@@ -928,13 +929,22 @@ export function startHealthAndAdminServer({
       // Chave calculada so apos assinatura + ticket validos: payload forjado nao envenena o dedupe.
       // A funcao nunca lanca: reentregas que aguardam a entrega em andamento recebem o mesmo status.
       const { duplicate, result: outcome } = await sommelierDeliveries.run(deliveryKey(payload, chatId, messageId), async () => {
+        // Timeout proprio: um envio travado nao pode prender as reentregas do sommelier (3 x 10s) e perder o
+        // veredito. Estourou -> 503 sem memorizar, e a proxima tentativa envia de novo (prefere duplicar a perder).
+        let timer;
+        const timeout = new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ ok: false, error: "Timeout ao enviar no WhatsApp." }), sommelierSendTimeoutMs);
+          timer.unref?.();
+        });
         try {
-          const sent = await sendSommelierResult(chatId, buildResultText(payload), quoted);
+          const sent = await Promise.race([sendSommelierResult(chatId, buildResultText(payload), quoted), timeout]);
           if (!sent || sent.ok === false) {
             return { ok: false, status: 503, error: sent?.error || "Cliente WhatsApp indisponivel." };
           }
         } catch (err) {
           return { ok: false, status: 502, error: err instanceof Error ? err.message : String(err) };
+        } finally {
+          clearTimeout(timer);
         }
         if (typeof onSommelierResult === "function") {
           // Pos-entrega, uma unica vez por job e nao bloqueante: falhas aqui (ex.: GitHub) nunca afetam a resposta.
