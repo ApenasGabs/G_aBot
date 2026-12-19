@@ -560,6 +560,7 @@ export function startHealthAndAdminServer({
   sendDirectMessage = async () => ({ ok: false, error: "not_initialized" }),
   sendSommelierResult = async () => ({ ok: false, error: "not_initialized" }),
   sommelierConfig = null,
+  onSommelierResult = null,
   getQrState = () => ({ qr: null, updatedAt: null }),
   supabaseConfigured = false,
 } = {}) {
@@ -918,14 +919,21 @@ export function startHealthAndAdminServer({
         return sendJson(res, 403, { ok: false, error: "Destino nao autorizado." });
       }
 
+      const quoted = {
+        messageId,
+        participant: typeof meta.requester === "string" ? meta.requester : undefined,
+        text: typeof meta.quotedText === "string" ? meta.quotedText : "",
+      };
       try {
-        const result = await sendSommelierResult(chatId, buildResultText(payload), {
-          messageId,
-          participant: typeof meta.requester === "string" ? meta.requester : undefined,
-          text: typeof meta.quotedText === "string" ? meta.quotedText : "",
-        });
+        const result = await sendSommelierResult(chatId, buildResultText(payload), quoted);
         if (!result || result.ok === false) {
           return sendJson(res, 503, { ok: false, error: result?.error || "Cliente WhatsApp indisponivel." });
+        }
+        if (typeof onSommelierResult === "function") {
+          // Pos-entrega e nao bloqueante: falhas aqui (ex.: GitHub) nunca afetam a resposta do webhook.
+          void Promise.resolve()
+            .then(() => onSommelierResult(payload, { chatId, quoted }))
+            .catch((err) => console.warn("[Sommelier] Pos-processamento falhou:", err?.message || err));
         }
         return sendJson(res, 200, { ok: true, delivered: true });
       } catch (err) {
