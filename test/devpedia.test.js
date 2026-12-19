@@ -16,24 +16,38 @@ import { createTicket, handleSommelierMessage } from "../src/services/sommelier.
 
 const GROUP = "120363000000000001@g.us";
 const SECRET = "whsec";
+const DEVPEDIA_ISSUES = "https://api.github.com/repos/ApenasGabs/devpedia/issues";
 const config = { enabled: true, token: "ghp_test", repo: "ApenasGabs/devpedia", autoLevels: ["green", "yellow"] };
 const sommelierConfig = { enabled: true, webhookSecret: SECRET, groupId: GROUP, rateLimitMax: 5, rateLimitWindowMs: 600000 };
-const silent = { log: () => {} };
+const silent = { log: () => {}, warn: () => {} };
+const json = (data, status = 200) => new Response(JSON.stringify(data), { status });
 
-/** GitHub falso: guarda issues em memoria e registra as chamadas. */
-const fakeGitHub = (initial = []) => {
+/**
+ * GitHub falso: issues do devpedia em memoria + GET /repos/{owner}/{repo}.
+ * `missing`: chaves "owner/repo" (minusculas) que dao 404; `renames`: chave -> "Owner/Novo"; `privateRepos`: chaves privadas.
+ */
+const fakeGitHub = ({ issues: initial = [], missing = [], renames = {}, privateRepos = [], listPage } = {}) => {
   const issues = [...initial];
   const calls = [];
   const fetchFn = async (url, init = {}) => {
-    calls.push({ url, method: init.method || "GET", headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
-    if ((init.method || "GET") === "POST") {
-      const created = { number: 100 + issues.length, html_url: `https://github.com/ApenasGabs/devpedia/issues/${100 + issues.length}`, ...JSON.parse(init.body) };
-      issues.push(created);
-      return new Response(JSON.stringify(created), { status: 201 });
+    const method = init.method || "GET";
+    calls.push({ url, method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
+    if (url.startsWith(DEVPEDIA_ISSUES)) {
+      if (method === "POST") {
+        const number = 100 + issues.length;
+        const created = { number, html_url: `https://github.com/ApenasGabs/devpedia/issues/${number}`, ...JSON.parse(init.body) };
+        issues.push(created);
+        return json(created, 201);
+      }
+      return json(listPage ? listPage(url) : issues);
     }
-    return new Response(JSON.stringify(issues), { status: 200 });
+    const [, owner, name] = new URL(url).pathname.match(/^\/repos\/([^/]+)\/([^/]+)$/) || [];
+    const key = `${owner}/${name}`.toLowerCase();
+    if (!owner || missing.includes(key)) return new Response('{"message":"Not Found"}', { status: 404 });
+    const full = renames[key] || `${owner}/${name}`;
+    return json({ html_url: `https://github.com/${full}`, description: `API: ${full}`, private: privateRepos.includes(key) });
   };
-  return { fetchFn, calls, issues };
+  return { fetchFn, calls, issues, posts: () => calls.filter((c) => c.method === "POST") };
 };
 
 const tool = (url, level, extra = {}) => ({ repo: { url, fullName: url.split("github.com/")[1], description: "Desc" }, verdict: { level }, ...extra });
@@ -47,17 +61,37 @@ test("normalizeGithubRepo aceita so repositorios GitHub validos", () => {
   });
   assert.equal(normalizeGithubRepo("acme/tool.git").url, "https://github.com/acme/tool");
   assert.equal(normalizeGithubRepo("https://www.github.com/acme/tool).").url, "https://github.com/acme/tool");
-  for (const bad of ["", "javascript:alert(1)", "https://gist.github.com/a/b", "https://evil.com/github.com/a/b", "https://github.com/acme", "a/b/c", "acme/..", "-bad/x"]) {
-    assert.equal(normalizeGithubRepo(bad), null, bad);
-  }
+  assert.equal(normalizeGithubRepo("my-org/x").key, "my-org/x");
+  const bad = [
+    "",
+    "javascript:alert(1)",
+    "https://gist.github.com/a/b",
+    "https://evil.com/github.com/a/b",
+    "https://github.com/acme",
+    "a/b/c",
+    "acme/..",
+    "-bad/x",
+    "bad-/x",
+    "a--b/x",
+    "https://github.com/settings/profile",
+    "https://github.com/orgs/acme",
+    "topics/ai",
+    "Marketplace/actions",
+  ];
+  for (const input of bad) assert.equal(normalizeGithubRepo(input), null, input);
 });
 
-test("sanitizeText neutraliza mencoes, HTML, quebras e cabecalhos", () => {
-  const out = sanitizeText("### Oi @fulano\n<script>x</script> ok");
-  assert.equal(out.includes("@fulano"), false);
+test("sanitizeText neutraliza mencoes, links, referencias, HTML e bidi", () => {
+  const out = sanitizeText(
+    "### Oi @fulano\n<script>x</script> [clique](https://evil.example) ![x](https://t.example/p.png) www.evil.example acme/other#1 #12 GH-3 ‮txt.exe",
+  );
+  assert.equal(/@fulano|\]\(|:\/\/|www\.|#\d|GH-\d|[<>\n‮]/i.test(out), false, out);
   assert.match(out, /@​fulano/);
-  assert.equal(/[<>\n]/.test(out), false);
+  assert.match(out, /\[clique\] \(https:​\/\/evil\.example\)/);
+  assert.match(out, /acme\/other#​1 #​12 GH​-3/);
   assert.equal(out.startsWith("#"), false);
+  assert.equal(sanitizeText("Fast! ORM_tipado *bom*"), "Fast! ORM_tipado *bom*");
+  assert.equal(sanitizeText("x".repeat(500)).length, 300);
 });
 
 test("buildDevpediaIssue gera o formato do Issue Form sem dados do participante", () => {
@@ -74,6 +108,15 @@ test("buildDevpediaIssue gera o formato do Issue Form sem dados do participante"
   const noSource = buildDevpediaIssue({ repo, sourceUrl: "javascript:alert(1)" });
   assert.equal(noSource.body.includes("Fonte"), false);
   assert.match(noSource.body, /### O que é\n\n_No response_/);
+});
+
+test("extractIssueLink reconhece links escritos a mao", () => {
+  const body = (link) => `### Link principal\n\n${link}\n\n### O que é\n\nhttps://github.com/outro/repo`;
+  for (const link of ["github.com/acme/tool", "<https://github.com/acme/tool>", "[repo](https://github.com/acme/tool)", "veja https://www.github.com/Acme/Tool/issues"]) {
+    assert.equal(extractIssueLink(body(link))?.key, "acme/tool", link);
+  }
+  assert.equal(extractIssueLink(body("https://npmjs.com/package/x")), null);
+  assert.equal(extractIssueLink("sem secao"), null);
 });
 
 test("parsePublishCommand: alvos validos, invalidos e limite", () => {
@@ -97,7 +140,7 @@ test("publisher desativado nao chama o GitHub", async () => {
 test("publisher cria issue, reaproveita existente (inclusive fechada) e evita corrida", async () => {
   const closed = { number: 7, state: "closed", html_url: "https://github.com/ApenasGabs/devpedia/issues/7", body: "### Link principal\n\nhttps://github.com/Old/Thing\n\n### O que é\n\nx" };
   const pr = { number: 8, pull_request: {}, body: "### Link principal\n\nhttps://github.com/pr/only" };
-  const gh = fakeGitHub([closed, pr]);
+  const gh = fakeGitHub({ issues: [closed, pr] });
   const pub = createDevpediaPublisher({ config, fetchFn: gh.fetchFn, logger: silent });
 
   const exists = await pub.publish({ repoUrl: "https://github.com/old/thing" });
@@ -107,26 +150,59 @@ test("publisher cria issue, reaproveita existente (inclusive fechada) e evita co
   const [a, b] = await Promise.all([pub.publish({ repoUrl: "acme/tool" }), pub.publish({ repoUrl: "https://github.com/ACME/tool" })]);
   assert.equal(a.status, "created");
   assert.equal(b, a);
-  const posts = gh.calls.filter((c) => c.method === "POST");
-  assert.equal(posts.length, 1);
-  assert.equal(posts[0].url, "https://api.github.com/repos/ApenasGabs/devpedia/issues");
-  assert.equal(posts[0].headers.Authorization, "Bearer ghp_test");
-  assert.deepEqual(posts[0].body.labels, ["ferramenta"]);
-  assert.match(gh.calls[0].url, /state=all&labels=ferramenta/);
+  assert.equal(gh.posts().length, 1);
+  assert.equal(gh.posts()[0].url, DEVPEDIA_ISSUES);
+  assert.equal(gh.posts()[0].headers.Authorization, "Bearer ghp_test");
+  assert.deepEqual(gh.posts()[0].body.labels, ["ferramenta"]);
+  assert.match(gh.calls.find((c) => c.url.startsWith(DEVPEDIA_ISSUES)).url, /state=all&labels=ferramenta/);
 
+  const callsBefore = gh.calls.length;
   const again = await pub.publish({ repoUrl: "acme/tool" });
   assert.equal(again.status, "exists");
-  assert.equal(gh.calls.filter((c) => c.method === "POST").length, 1);
+  assert.equal(gh.calls.length, callsBefore, "cache evita novas chamadas");
 
   assert.equal((await pub.publish({ repoUrl: "https://gitlab.com/a/b" })).status, "invalid");
   assert.equal((await pub.publish({ repoUrl: "pr/only" })).status, "created");
 });
 
-test("publisher devolve falha do GitHub sem lancar", async () => {
-  const pub = createDevpediaPublisher({ config, fetchFn: async () => new Response("rate limited", { status: 403 }), logger: silent });
+test("publisher confere existencia, segue renomeacao e usa descricao da API", async () => {
+  const existingNew = { number: 9, html_url: "https://github.com/ApenasGabs/devpedia/issues/9", body: "### Link principal\n\nhttps://github.com/acme/new-name" };
+  const gh = fakeGitHub({ issues: [existingNew], missing: ["e/ou"], renames: { "acme/old-name": "acme/new-name" }, privateRepos: ["acme/secret"] });
+  const pub = createDevpediaPublisher({ config, fetchFn: gh.fetchFn, logger: silent });
+
+  assert.equal((await pub.publish({ repoUrl: "e/ou" })).status, "not_found");
+  assert.equal((await pub.publish({ repoUrl: "acme/secret" })).status, "not_found");
+  const renamed = await pub.publish({ repoUrl: "acme/old-name" });
+  assert.deepEqual([renamed.status, renamed.number, renamed.name], ["exists", 9, "new-name"]);
+  assert.equal(gh.posts().length, 0);
+
+  const created = await pub.publish({ repoUrl: "acme/fresh" });
+  assert.equal(created.status, "created");
+  assert.match(gh.posts()[0].body.body, /### O que é\n\nAPI: acme\/fresh/);
+});
+
+test("publisher: falha do GitHub sem lancar e sem detalhe para o grupo", async () => {
+  const warns = [];
+  const pub = createDevpediaPublisher({
+    config,
+    fetchFn: async () => new Response('{"message":"Resource not accessible by personal access token"}', { status: 403 }),
+    logger: { log: () => {}, warn: (m) => warns.push(m) },
+  });
   const r = await pub.publish({ repoUrl: "a/b" });
   assert.equal(r.status, "failed");
-  assert.match(r.error, /GitHub HTTP 403/);
+  assert.equal(r.error, "GitHub HTTP 403");
+  assert.match(warns[0], /Resource not accessible/);
+  assert.equal(warns[0].includes("ghp_test"), false);
+});
+
+test("publisher avisa quando o dedupe atinge o limite de paginas", async () => {
+  const warns = [];
+  const filler = Array.from({ length: 100 }, (_, i) => ({ number: i, body: `### Link principal\n\nhttps://github.com/filler/r${i}` }));
+  const gh = fakeGitHub({ listPage: () => filler });
+  const pub = createDevpediaPublisher({ config, fetchFn: gh.fetchFn, logger: { log: () => {}, warn: (m) => warns.push(m) } });
+  assert.equal((await pub.publish({ repoUrl: "acme/tool" })).status, "created");
+  assert.equal(gh.calls.filter((c) => c.method === "GET" && c.url.startsWith(DEVPEDIA_ISSUES)).length, 10);
+  assert.match(warns[0], /Dedupe parou em 1000 issues/);
 });
 
 test("publishFromEvaluation publica so 🟢/🟡 e lista os 🔴", async () => {
@@ -151,6 +227,7 @@ test("publishFromEvaluation publica so 🟢/🟡 e lista os 🔴", async () => {
   const greenBody = gh.issues.find((i) => i.title === "green").body;
   assert.match(greenBody, /Resumo LLM/);
   assert.match(greenBody, /Fonte: https:\/\/www\.instagram\.com\/reel\/XYZ12\//);
+  assert.match(gh.issues.find((i) => i.title === "yellow").body, /### O que é\n\nDesc/);
 
   assert.deepEqual(await publishFromEvaluation({ ...payload, status: "failed" }, pub), { published: [], skipped: [] });
   assert.deepEqual(await publishFromEvaluation(payload, createDevpediaPublisher({ config: { ...config, enabled: false } })), { published: [], skipped: [] });
@@ -162,18 +239,20 @@ test("buildPublishReply resume cada resultado", () => {
     published: [
       { status: "created", name: "a", url: "u1" },
       { status: "exists", name: "b", url: "u2" },
-      { status: "failed", name: "c", error: "boom" },
+      { status: "failed", name: "c", error: "GitHub HTTP 502" },
       { status: "invalid", input: "lixo" },
+      { status: "not_found", name: "ou", input: "https://github.com/e/ou" },
       { status: "disabled" },
     ],
     skipped: [{ name: "r", url: "https://github.com/x/r", level: "red" }],
   });
   assert.match(text, /\*a\* foi para o devpedia \(aguarda moderação\): u1/);
   assert.match(text, /\*b\* já está no devpedia: u2/);
-  assert.match(text, /Não consegui enviar \*c\*.*boom/);
-  assert.match(text, /Link inválido para o devpedia: lixo/);
+  assert.match(text, /Não consegui enviar \*c\*.*GitHub HTTP 502/);
+  assert.match(text, /Link inválido para o devpedia \(só repositórios do GitHub\): lixo/);
+  assert.match(text, /Não achei o repositório público https:\/\/github\.com\/e\/ou/);
   assert.match(text, /!publicar https:\/\/github\.com\/x\/r/);
-  assert.equal(text.split("\n").length, 5);
+  assert.equal(text.split("\n").length, 6);
   assert.equal(buildPublishReply({}), "");
 });
 
@@ -213,9 +292,9 @@ test("!publicar no grupo: desativado, uso, limite e publicacao sem chamar o somm
   assert.equal(sommelierCalls, 0);
   assert.equal(gh.issues.length, 1);
   assert.match(replies.at(-1), /\*tool\* foi para o devpedia/);
-  assert.match(replies.at(-1), /Link inválido para o devpedia: lixo/);
+  assert.match(replies.at(-1), /Link inválido para o devpedia \(só repositórios do GitHub\): lixo/);
   assert.match(replies[0], /não está ativada/);
-  assert.match(replies[1], /Uso: !publicar/);
+  assert.match(replies[1], /Uso: !publicar.*só GitHub/);
 });
 
 test("rota do webhook chama onSommelierResult so apos entrega e ignora falhas dele", async () => {

@@ -18,12 +18,22 @@ const VERDICT_LABEL = {
   red: "🔴 hype ou abandonado",
 };
 
-const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+// Regras de username do GitHub: alfanumerico com hifens simples no meio, ate 39 caracteres.
+const OWNER_RE = /^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/;
 const NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
+// Primeiro segmento de rotas do proprio GitHub que nao sao donos de repositorio.
+const RESERVED_OWNERS = new Set(
+  (
+    "about account apps blog collections contact customer-stories enterprise events explore features " +
+    "issues join login logout marketplace new notifications organizations orgs pricing pulls readme search " +
+    "security settings site sponsors stars team teams topics trending users"
+  ).split(" "),
+);
 
 /**
  * Normaliza `https://github.com/dono/repo[...]` ou `dono/repo` para a URL canonica do repositorio.
- * Retorna null para qualquer outra coisa (outros hosts, protocolos, caminhos reservados).
+ * Retorna null para qualquer outra coisa (outros hosts, protocolos, rotas reservadas do GitHub).
+ * Validacao apenas sintatica: a existencia do repositorio e conferida no publish.
  */
 export const normalizeGithubRepo = (input) => {
   const raw = String(input || "").trim().replace(/[).,;!?]+$/, "");
@@ -48,17 +58,33 @@ export const normalizeGithubRepo = (input) => {
   }
 
   name = String(name || "").replace(/\.git$/i, "");
-  if (!OWNER_RE.test(String(owner || "")) || !NAME_RE.test(name) || name === "." || name === "..") return null;
+  owner = String(owner || "");
+  if (!OWNER_RE.test(owner) || RESERVED_OWNERS.has(owner.toLowerCase())) return null;
+  if (!NAME_RE.test(name) || name === "." || name === "..") return null;
   return { owner, name, url: `https://github.com/${owner}/${name}`, key: `${owner}/${name}`.toLowerCase() };
 };
 
-/** Texto livre vindo do GitHub/Instagram: uma linha, sem HTML, sem @menções (que notificariam pessoas). */
+const ZWSP = "​";
+// Controle C0/C1 e marcas bidi (ex.: U+202E inverte o texto exibido). O ZWSP inserido abaixo nao entra aqui.
+const UNSAFE_CHARS_RE = /[\u0000-\u001F\u007F-\u009F‎‏‪-‮⁦-⁩]/g;
+
+/**
+ * Texto livre controlado por terceiros (descricao do repo, legenda) indo para uma issue publica:
+ * uma linha, sem HTML, e com as construcoes que o GitHub transformaria em link/notificacao quebradas
+ * por um espaco invisivel (mantem o texto legivel no site do devpedia, sem barras de escape).
+ */
 export const sanitizeText = (value, max = 300) =>
   String(value || "")
     .replace(/[\r\n]+/g, " ")
+    .replace(UNSAFE_CHARS_RE, "")
     .replace(/[<>]/g, "")
     .replace(/^#+\s*/, "")
-    .replace(/@(?=[A-Za-z0-9_-])/g, "@​")
+    .replace(/@(?=[A-Za-z0-9_-])/g, `@${ZWSP}`) // @menções
+    .replace(/#(?=\d)/g, `#${ZWSP}`) // #12 e dono/repo#12 (referencias cruzadas)
+    .replace(/\bGH-(?=\d)/gi, (m) => `${m.slice(0, 2)}${ZWSP}-`) // GH-12
+    .replace(/\]\(/g, "] (") // [texto](url) e ![img](url)
+    .replace(/:\/\//g, `:${ZWSP}//`) // autolink de URL
+    .replace(/\bwww\./gi, (m) => `${m.slice(0, 3)}${ZWSP}.`) // autolink www.
     .replace(/\s{2,}/g, " ")
     .trim()
     .slice(0, max);
@@ -99,9 +125,10 @@ export const buildDevpediaIssue = ({ repo, description, sourceUrl, verdictLevel 
 
 /** Le o link principal de uma issue existente do devpedia. */
 export const extractIssueLink = (body) => {
-  const match = String(body || "").match(/^###\s+Link principal\s*$([\s\S]*?)(?=^###\s|(?![\s\S]))/m);
-  const line = match?.[1]?.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-  return line ? normalizeGithubRepo(line) : null;
+  const section = String(body || "").match(/^###\s+Link principal\s*$([\s\S]*?)(?=^###\s|(?![\s\S]))/m)?.[1] || "";
+  // Aceita link escrito a mao: sem esquema, entre <>, dentro de [texto](url).
+  const found = section.match(/(?:https?:\/\/)?(?:www\.)?github\.com\/[^\s<>()[\]]+/i)?.[0];
+  return found ? normalizeGithubRepo(/^https?:\/\//i.test(found) ? found : `https://${found}`) : null;
 };
 
 /** `!publicar <link GitHub | dono/repo> ...` -> { targets, invalid } ou null se nao for o comando. */
@@ -144,10 +171,26 @@ export const createDevpediaPublisher = ({ config, fetchFn = fetch, logger = cons
       signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) {
+      // O grupo so recebe o status; o detalhe (pode citar permissoes do token) fica no log.
       const detail = await res.text().catch(() => "");
-      throw new Error(`GitHub HTTP ${res.status} ${detail.slice(0, 160)}`.trim());
+      logger.warn?.(`[Devpedia] GitHub HTTP ${res.status} em ${init.method || "GET"} ${path}: ${detail.slice(0, 200)}`);
+      const err = new Error(`GitHub HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
     return res.json();
+  };
+
+  /** Confere que o repositorio existe e e publico; devolve nome/URL canonicos (segue renomeacoes). */
+  const fetchRepo = async (repo) => {
+    try {
+      const data = await github(`/repos/${repo.owner}/${repo.name}`);
+      const canonical = normalizeGithubRepo(data?.html_url);
+      return canonical ? { ...canonical, description: data.description || "", private: Boolean(data.private) } : null;
+    } catch (err) {
+      if (err.status === 404) return null;
+      throw err;
+    }
   };
 
   const findExisting = async (key) => {
@@ -163,20 +206,31 @@ export const createDevpediaPublisher = ({ config, fetchFn = fetch, logger = cons
         if (link) known.set(link.key, { number: issue.number, url: issue.html_url });
       }
       if (known.has(key)) return known.get(key);
-      if (issues.length < 100) break;
+      if (issues.length < 100) return null;
     }
+    logger.warn?.(`[Devpedia] Dedupe parou em ${MAX_LIST_PAGES * 100} issues; ${key} pode gerar duplicata.`);
     return null;
   };
 
-  const doPublish = async (repo, details) => {
+  const doPublish = async (input, details) => {
+    const cached = known.get(input.key);
+    if (cached) return { status: "exists", name: input.name, ...cached };
+
+    const repo = await fetchRepo(input);
+    if (!repo || repo.private) return { status: "not_found", name: input.name, input: input.url };
+
     const existing = await findExisting(repo.key);
-    if (existing) return { status: "exists", name: repo.name, ...existing };
+    if (existing) {
+      known.set(input.key, existing);
+      return { status: "exists", name: repo.name, ...existing };
+    }
     const issue = await github(`/repos/${config.repo}/issues`, {
       method: "POST",
-      body: JSON.stringify(buildDevpediaIssue({ repo, ...details })),
+      body: JSON.stringify(buildDevpediaIssue({ repo, ...details, description: details.description || repo.description })),
     });
     const created = { number: issue.number, url: issue.html_url };
     known.set(repo.key, created);
+    known.set(input.key, created);
     logger.log?.(`[Devpedia] Issue #${created.number} criada para ${repo.key}`);
     return { status: "created", name: repo.name, ...created };
   };
@@ -235,7 +289,8 @@ export const buildPublishReply = ({ published = [], skipped = [] }) => {
   for (const r of published) {
     if (r.status === "created") lines.push(`📚 *${r.name}* foi para o devpedia (aguarda moderação): ${r.url}`);
     else if (r.status === "exists") lines.push(`📚 *${r.name}* já está no devpedia: ${r.url}`);
-    else if (r.status === "invalid") lines.push(`❌ Link inválido para o devpedia: ${r.input}`);
+    else if (r.status === "invalid") lines.push(`❌ Link inválido para o devpedia (só repositórios do GitHub): ${r.input}`);
+    else if (r.status === "not_found") lines.push(`❌ Não achei o repositório público ${r.input} no GitHub.`);
     else if (r.status === "failed") lines.push(`❌ Não consegui enviar *${r.name}* ao devpedia (${String(r.error).slice(0, 120)})`);
   }
   for (const s of skipped) {

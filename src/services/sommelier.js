@@ -141,7 +141,7 @@ const handlePublishCommand = async ({ command, authorId, reply, config, limiter,
     return { handled: true, reason: "publish_disabled" };
   }
   if (command.targets.length === 0) {
-    await reply("📚 Uso: !publicar https://github.com/dono/repositorio (ou dono/repositorio). Até 3 por mensagem.");
+    await reply("📚 Uso: !publicar https://github.com/dono/repositorio (ou dono/repositorio). Até 3 por mensagem, só GitHub. Para avaliar um Reels, mande o link sem o comando.");
     return { handled: true, reason: "publish_usage" };
   }
   if (!limiter(authorId, command.targets.length)) {
