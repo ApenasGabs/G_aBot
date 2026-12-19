@@ -1,10 +1,11 @@
 import Database from "better-sqlite3";
 import { mkdir } from "node:fs/promises";
 import { initWhatsappBot } from "./src/bot/whatsapp.js";
-import { BACKUP_CONFIG, BOT_CONFIG, PATHS, SOMMELIER_CONFIG, SUPABASE_CONFIG } from "./src/config.js";
+import { BACKUP_CONFIG, BOT_CONFIG, DEVPEDIA_CONFIG, PATHS, SOMMELIER_CONFIG, SUPABASE_CONFIG } from "./src/config.js";
 import { createRepo } from "./src/db/repo.js";
 import { setupDatabase } from "./src/db/schema.js";
 import { getAIConfig, isAIEnabled } from "./src/services/aiCouponParser.js";
+import { buildPublishReply, createDevpediaPublisher, publishFromEvaluation } from "./src/services/devpedia.js";
 import { startBackupScheduler } from "./src/services/backupService.js";
 import { startHealthAndAdminServer } from "./src/services/healthServer.js";
 import { getPendingQr } from "./src/services/qrState.js";
@@ -103,6 +104,10 @@ async function main() {
   setupDatabase(db);
   botDb = db;
 
+  // Instancia unica: webhook (auto 🟢/🟡) e comando !publicar compartilham o cache anti-duplicata.
+  const devpediaPublisher = createDevpediaPublisher({ config: DEVPEDIA_CONFIG });
+  console.log(`[Devpedia] Publicacao ${devpediaPublisher.enabled ? `ativa em ${DEVPEDIA_CONFIG.repo} (auto: ${DEVPEDIA_CONFIG.autoLevels.join(",") || "nenhum"})` : "desativada (DEVPEDIA_GITHUB_TOKEN ausente)"}`);
+
   if (BOT_CONFIG.healthPort > 0) {
     healthHttpServer = await startHealthAndAdminServer({
       port: BOT_CONFIG.healthPort,
@@ -165,6 +170,11 @@ async function main() {
         return wppClient.sendGroupReply(chatId, text, quoted);
       },
       sommelierConfig: SOMMELIER_CONFIG,
+      onSommelierResult: async (payload, { chatId, quoted }) => {
+        const outcome = await publishFromEvaluation(payload, devpediaPublisher, DEVPEDIA_CONFIG.autoLevels);
+        const text = buildPublishReply(outcome);
+        if (text && wppClient?.sendGroupReply) await wppClient.sendGroupReply(chatId, text, quoted);
+      },
       supabaseConfigured: Boolean(SUPABASE_CONFIG.url && SUPABASE_CONFIG.key),
     });
   }
@@ -215,6 +225,7 @@ async function main() {
     authDir: PATHS.authDir,
     logsGroupsDir: PATHS.logsGroupsDir,
     logsUsersDir: PATHS.logsUsersDir,
+    devpediaPublisher,
     onControllerReady: (controller) => {
       wppClient = controller;
     },

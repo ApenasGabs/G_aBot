@@ -94,6 +94,18 @@ export const SOMMELIER_CONFIG = {
   rateLimitWindowMs: parseInt(process.env.SOMMELIER_RATE_LIMIT_WINDOW_MIN || "10", 10) * 60 * 1000,
 };
 
+const VERDICT_LEVELS = ["green", "yellow", "red"];
+
+export const DEVPEDIA_CONFIG = {
+  enabled: process.env.DEVPEDIA_ENABLED !== "false" && Boolean((process.env.DEVPEDIA_GITHUB_TOKEN || "").trim()),
+  token: (process.env.DEVPEDIA_GITHUB_TOKEN || "").trim(),
+  repo: (process.env.DEVPEDIA_REPO || "ApenasGabs/devpedia").trim(),
+  autoLevels: (process.env.DEVPEDIA_AUTO_LEVELS || "green,yellow")
+    .split(",")
+    .map((level) => level.trim().toLowerCase())
+    .filter((level) => VERDICT_LEVELS.includes(level)),
+};
+
 export const BACKUP_CONFIG = {
   intervalMs: 24 * 60 * 60 * 1000,
   maxFiles: 30,

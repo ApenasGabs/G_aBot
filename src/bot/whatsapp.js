@@ -253,6 +253,7 @@ export async function initWhatsappBot({
   authDir,
   logsGroupsDir,
   logsUsersDir,
+  devpediaPublisher = null,
   createSocket = makeWASocket,
   fetchVersion = null,
   fetchWaWebVersion = fetchLatestWaWebVersion,
@@ -866,6 +867,7 @@ export async function initWhatsappBot({
               reply: (replyText) => client.sendMessage(chatId, { text: replyText }, { quoted: quotedMsg }),
               config: SOMMELIER_CONFIG,
               limiter: sommelierLimiter,
+              publisher: devpediaPublisher,
             }).catch((err) => console.warn("[Sommelier] Falha ao tratar mensagem:", err?.message || err));
             continue;
           }

@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { buildPublishReply, parsePublishCommand } from "./devpedia.js";
 
 /**
  * Integracao com o tool-sommelier (https://github.com/ApenasGabs/tool-sommelier).
@@ -101,7 +102,10 @@ export const requestEvaluation = async ({ url, chatId, messageId, quotedText, re
  * Trata uma mensagem do grupo Sommelier. Nunca lanca: erros viram resposta no grupo.
  * `reply(text)` deve responder citando a mensagem original.
  */
-export const handleSommelierMessage = async ({ chatId, messageId, authorId, text, reply, config, limiter, fetchFn }) => {
+export const handleSommelierMessage = async ({ chatId, messageId, authorId, text, reply, config, limiter, fetchFn, publisher = null }) => {
+  const command = parsePublishCommand(text);
+  if (command) return handlePublishCommand({ command, authorId, reply, config, limiter, publisher });
+
   const links = extractSommelierLinks(text);
   if (links.length === 0) return { handled: false, reason: "no_links" };
 
@@ -128,6 +132,30 @@ export const handleSommelierMessage = async ({ chatId, messageId, authorId, text
     await reply(`❌ Nao consegui enviar para avaliacao:\n${failed.join("\n")}`);
   }
   return { handled: true, reason: accepted.length > 0 ? "requested" : "failed", accepted, failed };
+};
+
+/** `!publicar <link GitHub | dono/repo>`: envia a ferramenta ao devpedia sem depender do veredito. */
+const handlePublishCommand = async ({ command, authorId, reply, config, limiter, publisher }) => {
+  if (!publisher?.enabled) {
+    await reply("📚 A publicação no devpedia não está ativada neste bot.");
+    return { handled: true, reason: "publish_disabled" };
+  }
+  if (command.targets.length === 0) {
+    await reply("📚 Uso: !publicar https://github.com/dono/repositorio (ou dono/repositorio). Até 3 por mensagem.");
+    return { handled: true, reason: "publish_usage" };
+  }
+  if (!limiter(authorId, command.targets.length)) {
+    await reply(`⏳ Calma, sommelier tambem descansa. Limite de ${config.rateLimitMax} links a cada ${Math.round(config.rateLimitWindowMs / 60000)} min por pessoa.`);
+    return { handled: true, reason: "rate_limited" };
+  }
+
+  const published = [];
+  for (const target of command.targets) {
+    published.push(await publisher.publish({ repoUrl: target.url }));
+  }
+  const invalid = command.invalid.map((input) => ({ status: "invalid", input }));
+  await reply(buildPublishReply({ published: [...published, ...invalid] }));
+  return { handled: true, reason: "published", published };
 };
 
 /** Monta o texto final a partir do payload do webhook (job do tool-sommelier). */

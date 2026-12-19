@@ -352,3 +352,16 @@ com o veredito (🟢 vale testar / 🟡 com ressalvas / 🔴 hype ou abandonado)
   (`X-Sommelier-Signature`) e por um ticket que o próprio bot assina com `chatId|messageId`.
 - Mensagens do grupo não entram no fluxo de ofertas/cupons.
 - Configuração: variáveis `SOMMELIER_*` no `.env.example`. O bot precisa estar no grupo.
+
+### 📚 Publicação no devpedia
+
+As ferramentas avaliadas viram issues no [devpedia](https://github.com/ApenasGabs/devpedia) (label `ferramenta`),
+onde o workflow reavalia o link e a moderação aplica `aprovado` para publicar no site.
+
+- **Automático:** veredito 🟢 ou 🟡 (`DEVPEDIA_AUTO_LEVELS`) abre a issue depois que o veredito é entregue no grupo,
+  e o bot responde com o link.
+- **Manual:** `!publicar https://github.com/dono/repo` (ou `dono/repo`, até 3) publica qualquer ferramenta, inclusive 🔴.
+  Conta no mesmo limite por pessoa do sommelier.
+- **Sem duplicatas:** se já existir issue (aberta ou fechada) com o mesmo repositório, o bot só devolve o link.
+- **Privacidade:** o devpedia é público; nenhum dado do participante vai para a issue e `@menções` são neutralizadas.
+- Ativa só com `DEVPEDIA_GITHUB_TOKEN` (fine-grained PAT restrito ao devpedia com *Issues: Read and write*).
