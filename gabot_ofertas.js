@@ -5,7 +5,11 @@ import { BACKUP_CONFIG, BOT_CONFIG, DEVPEDIA_CONFIG, PATHS, SOMMELIER_CONFIG, SU
 import { createRepo } from "./src/db/repo.js";
 import { setupDatabase } from "./src/db/schema.js";
 import { getAIConfig, isAIEnabled } from "./src/services/aiCouponParser.js";
-import { buildPublishReply, createDevpediaPublisher, publishFromEvaluation } from "./src/services/devpedia.js";
+import {
+  createDevpediaPublisher,
+  createGithubUserStore,
+  createPublishPromptFlow,
+} from "./src/services/devpedia.js";
 import { startBackupScheduler } from "./src/services/backupService.js";
 import { startHealthAndAdminServer } from "./src/services/healthServer.js";
 import { getPendingQr } from "./src/services/qrState.js";
@@ -104,8 +108,13 @@ async function main() {
   setupDatabase(db);
   botDb = db;
 
-  // Instancia unica: webhook (auto 🟢/🟡) e comando !publicar compartilham o cache anti-duplicata.
+  // Instancia unica: fluxo interativo de confirmacao e comando !publicar compartilham cache e store @github.
   const devpediaPublisher = createDevpediaPublisher({ config: DEVPEDIA_CONFIG });
+  const githubUserStore = createGithubUserStore(db);
+  const devpediaFlow = createPublishPromptFlow({
+    publisher: devpediaPublisher,
+    userStore: githubUserStore,
+  });
 
   if (BOT_CONFIG.healthPort > 0) {
     healthHttpServer = await startHealthAndAdminServer({
@@ -170,9 +179,11 @@ async function main() {
       },
       sommelierConfig: SOMMELIER_CONFIG,
       onSommelierResult: async (payload, { chatId, quoted }) => {
-        const outcome = await publishFromEvaluation(payload, devpediaPublisher, DEVPEDIA_CONFIG.autoLevels);
-        const text = buildPublishReply(outcome);
-        if (text && wppClient?.sendGroupReply) await wppClient.sendGroupReply(chatId, text, quoted);
+        const requesterJid = quoted?.participant || payload?.metadata?.requester || "";
+        const prompt = devpediaFlow.offerFromEvaluation(payload, { chatId, requesterJid });
+        if (prompt && wppClient?.sendGroupReply) {
+          await wppClient.sendGroupReply(chatId, prompt.text, quoted, { mentions: prompt.mentions });
+        }
       },
       supabaseConfigured: Boolean(SUPABASE_CONFIG.url && SUPABASE_CONFIG.key),
     });
@@ -225,6 +236,7 @@ async function main() {
     logsGroupsDir: PATHS.logsGroupsDir,
     logsUsersDir: PATHS.logsUsersDir,
     devpediaPublisher,
+    devpediaFlow,
     onControllerReady: (controller) => {
       wppClient = controller;
     },

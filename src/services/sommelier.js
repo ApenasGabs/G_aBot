@@ -102,9 +102,25 @@ export const requestEvaluation = async ({ url, chatId, messageId, quotedText, re
  * Trata uma mensagem do grupo Sommelier. Nunca lanca: erros viram resposta no grupo.
  * `reply(text)` deve responder citando a mensagem original.
  */
-export const handleSommelierMessage = async ({ chatId, messageId, authorId, text, reply, config, limiter, fetchFn, publisher = null }) => {
+export const handleSommelierMessage = async ({
+  chatId,
+  messageId,
+  authorId,
+  text,
+  reply,
+  config,
+  limiter,
+  fetchFn,
+  publisher = null,
+  publishFlow = null,
+}) => {
+  if (publishFlow) {
+    const flowResult = await publishFlow.handleMessage({ chatId, authorId, text, reply });
+    if (flowResult?.handled) return flowResult;
+  }
+
   const command = parsePublishCommand(text);
-  if (command) return handlePublishCommand({ command, authorId, reply, config, limiter, publisher });
+  if (command) return handlePublishCommand({ command, authorId, reply, config, limiter, publisher, publishFlow });
 
   const links = extractSommelierLinks(text);
   if (links.length === 0) return { handled: false, reason: "no_links" };
@@ -135,7 +151,7 @@ export const handleSommelierMessage = async ({ chatId, messageId, authorId, text
 };
 
 /** `!publicar <link GitHub | dono/repo>`: envia a ferramenta ao devpedia sem depender do veredito. */
-const handlePublishCommand = async ({ command, authorId, reply, config, limiter, publisher }) => {
+const handlePublishCommand = async ({ command, authorId, reply, config, limiter, publisher, publishFlow = null }) => {
   if (!publisher?.enabled) {
     await reply("📚 A publicação no devpedia não está ativada neste bot.");
     return { handled: true, reason: "publish_disabled" };
@@ -149,9 +165,10 @@ const handlePublishCommand = async ({ command, authorId, reply, config, limiter,
     return { handled: true, reason: "rate_limited" };
   }
 
+  const suggestedBy = publishFlow?.getGithubLogin?.(authorId) || null;
   const published = [];
   for (const target of command.targets) {
-    published.push(await publisher.publish({ repoUrl: target.url }));
+    published.push(await publisher.publish({ repoUrl: target.url, suggestedBy }));
   }
   const invalid = command.invalid.map((input) => ({ status: "invalid", input }));
   await reply(buildPublishReply({ published: [...published, ...invalid] }));
