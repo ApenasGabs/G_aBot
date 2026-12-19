@@ -324,8 +324,10 @@ test("rota do webhook chama onSommelierResult so apos entrega e ignora falhas de
       if (throwInHook) throw new Error("github down");
     },
   });
+  let jobSeq = 0;
+  // Cada job real tem um UUID proprio; sem isso as chamadas seriam tratadas como reentregas (dedupe).
   const post = (payload, signWith = SECRET) => {
-    const body = JSON.stringify(payload);
+    const body = JSON.stringify({ id: `job-${++jobSeq}`, ...payload });
     return fetch(`http://127.0.0.1:${srv.port}/api/sommelier/result`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Sommelier-Signature": `sha256=${createHmac("sha256", signWith).update(body).digest("hex")}` },
