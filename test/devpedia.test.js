@@ -62,6 +62,7 @@ test("normalizeGithubRepo aceita so repositorios GitHub validos", () => {
   assert.equal(normalizeGithubRepo("acme/tool.git").url, "https://github.com/acme/tool");
   assert.equal(normalizeGithubRepo("https://www.github.com/acme/tool).").url, "https://github.com/acme/tool");
   assert.equal(normalizeGithubRepo("my-org/x").key, "my-org/x");
+  assert.equal(normalizeGithubRepo("https://github.com/foo-/bar").key, "foo-/bar", "contas antigas com hifen no fim");
   const bad = [
     "",
     "javascript:alert(1)",
@@ -71,8 +72,7 @@ test("normalizeGithubRepo aceita so repositorios GitHub validos", () => {
     "a/b/c",
     "acme/..",
     "-bad/x",
-    "bad-/x",
-    "a--b/x",
+    `${"a".repeat(40)}/x`,
     "https://github.com/settings/profile",
     "https://github.com/orgs/acme",
     "topics/ai",
@@ -116,6 +116,9 @@ test("extractIssueLink reconhece links escritos a mao", () => {
     assert.equal(extractIssueLink(body(link))?.key, "acme/tool", link);
   }
   assert.equal(extractIssueLink(body("https://npmjs.com/package/x")), null);
+  for (const fake of ["https://gist.github.com/user/abc123", "https://evil.example/github.com/acme/tool", "notgithub.com/acme/tool"]) {
+    assert.equal(extractIssueLink(body(fake)), null, fake);
+  }
   assert.equal(extractIssueLink("sem secao"), null);
 });
 
@@ -179,6 +182,16 @@ test("publisher confere existencia, segue renomeacao e usa descricao da API", as
   const created = await pub.publish({ repoUrl: "acme/fresh" });
   assert.equal(created.status, "created");
   assert.match(gh.posts()[0].body.body, /### O que é\n\nAPI: acme\/fresh/);
+});
+
+test("publisher: nome antigo e novo do mesmo repo ao mesmo tempo criam uma unica issue", async () => {
+  const gh = fakeGitHub({ renames: { "acme/old-name": "acme/new-name" } });
+  const pub = createDevpediaPublisher({ config, fetchFn: gh.fetchFn, logger: silent });
+  const [viaOld, viaNew] = await Promise.all([pub.publish({ repoUrl: "acme/old-name" }), pub.publish({ repoUrl: "acme/new-name" })]);
+  assert.equal(gh.posts().length, 1);
+  assert.equal(viaOld.number, viaNew.number);
+  assert.equal(viaOld.name, "new-name");
+  assert.equal((await pub.publish({ repoUrl: "acme/old-name" })).status, "exists");
 });
 
 test("publisher: falha do GitHub sem lancar e sem detalhe para o grupo", async () => {

@@ -18,8 +18,9 @@ const VERDICT_LABEL = {
   red: "🔴 hype ou abandonado",
 };
 
-// Regras de username do GitHub: alfanumerico com hifens simples no meio, ate 39 caracteres.
-const OWNER_RE = /^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/;
+// Tolerante de proposito: contas antigas do GitHub tem hifen no fim ou "--". Lixo sintaticamente valido
+// (ex.: "e/ou") e barrado no publish, que confere a existencia do repositorio na API.
+const OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
 const NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
 // Primeiro segmento de rotas do proprio GitHub que nao sao donos de repositorio.
 const RESERVED_OWNERS = new Set(
@@ -127,7 +128,8 @@ export const buildDevpediaIssue = ({ repo, description, sourceUrl, verdictLevel 
 export const extractIssueLink = (body) => {
   const section = String(body || "").match(/^###\s+Link principal\s*$([\s\S]*?)(?=^###\s|(?![\s\S]))/m)?.[1] || "";
   // Aceita link escrito a mao: sem esquema, entre <>, dentro de [texto](url).
-  const found = section.match(/(?:https?:\/\/)?(?:www\.)?github\.com\/[^\s<>()[\]]+/i)?.[0];
+  // A fronteira (?<!...) impede casar gist.github.com, notgithub.com e evil.example/github.com.
+  const found = section.match(/(?<![\w./-])(?:https?:\/\/)?(?:www\.)?github\.com\/[^\s<>()[\]]+/i)?.[0];
   return found ? normalizeGithubRepo(/^https?:\/\//i.test(found) ? found : `https://${found}`) : null;
 };
 
@@ -156,7 +158,8 @@ export const parsePublishCommand = (text) => {
 export const createDevpediaPublisher = ({ config, fetchFn = fetch, logger = console } = {}) => {
   const enabled = Boolean(config?.enabled && config?.token && config?.repo);
   const known = new Map(); // key -> { number, url }
-  const inflight = new Map(); // key -> Promise
+  const inflight = new Map(); // chave do input -> Promise
+  const canonicalInflight = new Map(); // chave canonica (apos a API) -> Promise
 
   const github = async (path, init = {}) => {
     const res = await fetchFn(`https://api.github.com${path}`, {
@@ -219,6 +222,14 @@ export const createDevpediaPublisher = ({ config, fetchFn = fetch, logger = cons
     const repo = await fetchRepo(input);
     if (!repo || repo.private) return { status: "not_found", name: input.name, input: input.url };
 
+    // Inputs diferentes que resolvem para o mesmo repo (renomeado) compartilham a mesma criacao.
+    if (canonicalInflight.has(repo.key)) return canonicalInflight.get(repo.key);
+    const task = findOrCreate(input, repo, details).finally(() => canonicalInflight.delete(repo.key));
+    canonicalInflight.set(repo.key, task);
+    return task;
+  };
+
+  const findOrCreate = async (input, repo, details) => {
     const existing = await findExisting(repo.key);
     if (existing) {
       known.set(input.key, existing);
