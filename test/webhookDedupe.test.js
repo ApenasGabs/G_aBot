@@ -166,18 +166,21 @@ test("deduper: entregas concorrentes terminando juntas respeitam o teto", async 
 /** Servidor de teste + helper que assina o payload. */
 const startServer = async (options) => {
   const srv = await startHealthAndAdminServer({ port: 0, host: "127.0.0.1", sommelierConfig, ...options });
-  const post = (payload, { signWith = SECRET } = {}) => {
+  // `signal` do cliente: se a requisicao ficar pendurada, o abort fecha o socket e o srv.close() consegue terminar.
+  const post = (payload, { signWith = SECRET, signal = AbortSignal.timeout(2000) } = {}) => {
     const body = JSON.stringify(payload);
     return fetch(`http://127.0.0.1:${srv.port}/api/sommelier/result`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Sommelier-Signature": `sha256=${createHmac("sha256", signWith).update(body).digest("hex")}` },
       body,
+      signal,
     });
   };
   return { srv, post };
 };
 
-test("rota: envio travado estoura o timeout (503 sem memorizar) e a proxima tentativa entrega", async () => {
+// timeout do teste: se o Promise.race regredir, falha rapido em vez de travar o CI.
+test("rota: envio travado estoura o timeout (503 sem memorizar) e a proxima tentativa entrega", { timeout: 5000 }, async () => {
   const sent = [];
   let hang = true;
   const { srv, post } = await startServer({
@@ -238,4 +241,17 @@ test("rota: ticket invalido com o mesmo id nao bloqueia a entrega legitima", asy
   } finally {
     await srv.close();
   }
+});
+
+test("deduper: reentrega com o mapa cheio continua duplicada", async () => {
+  const dedupe = createDeliveryDeduper({ max: 2 });
+  let calls = 0;
+  const ok = async () => {
+    calls++;
+    return { ok: true };
+  };
+  await dedupe.run("x", ok);
+  await dedupe.run("y", ok);
+  assert.equal((await dedupe.run("x", ok)).duplicate, true);
+  assert.equal(calls, 2);
 });

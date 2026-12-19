@@ -185,17 +185,18 @@ export const createDeliveryDeduper = ({ ttlMs = 60 * 60 * 1000, max = 1000, now 
   const inflight = new Map(); // key -> Promise<result>
   const delivered = new Map(); // key -> { result, at } (ordem de insercao = mais antigo primeiro)
 
-  // Remove expirados e os mais antigos ate sobrar espaco para `room` insercoes (o mapa nunca passa de `max`).
-  const prune = (room = 0) => {
+  // Remove expirados e os mais antigos ate o mapa caber em `max` (chamado tambem logo apos cada insercao).
+  const prune = () => {
     const cutoff = now() - ttlMs;
     for (const [key, entry] of delivered) {
-      if (entry.at > cutoff && delivered.size + room <= max) break;
+      if (entry.at > cutoff && delivered.size <= max) break;
       delivered.delete(key);
     }
   };
 
   const run = async (key, fn) => {
-    prune(1);
+    // Sem reservar espaco aqui: com o mapa cheio isso descartaria a chave de uma reentrega antes de checa-la.
+    prune();
     const done = delivered.get(key);
     if (done) return { duplicate: true, result: done.result };
     if (inflight.has(key)) return { duplicate: true, result: await inflight.get(key) };

@@ -562,6 +562,8 @@ export function startHealthAndAdminServer({
   sommelierConfig = null,
   onSommelierResult = null,
   sommelierDeliveries = createDeliveryDeduper(),
+  // Acoplado ao tool-sommelier (deliverWebhook: 3 tentativas x 10s, backoff 1s e 4s): a 2a tentativa chega em ~11s
+  // e a 3a em ~24s. O timeout precisa estourar entre elas (< ~24s) para a 3a tentativa encontrar a falha e reenviar.
   sommelierSendTimeoutMs = 20000,
   getQrState = () => ({ qr: null, updatedAt: null }),
   supabaseConfigured = false,
