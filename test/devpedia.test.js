@@ -1,6 +1,8 @@
+import Database from "better-sqlite3";
 import assert from "node:assert/strict";
 import { createHmac, generateKeyPairSync } from "node:crypto";
 import test from "node:test";
+import { setupDatabase } from "../src/db/schema.js";
 import {
   buildDevpediaIssue,
   buildPublishReply,
@@ -544,4 +546,92 @@ test("createPublishPromptFlow pergunta com mencao, pede @github so na 1a vez e s
   });
   assert.equal(r4.reason, "github_saved");
   assert.equal(userStore.get(USER), "novo-dev");
+});
+
+test("awaiting_github ignora conversa comum/telefone, extrai @usuario de frases e persiste em SQLite real", async () => {
+  const db = new Database(":memory:");
+  setupDatabase(db);
+  const userStore = createGithubUserStore(db);
+  const published = [];
+  const publisher = {
+    enabled: true,
+    publish: async (args) => {
+      published.push(args);
+      return { status: "created", name: "cheip-os", number: 16, url: "https://github.com/ApenasGabs/devpedia/issues/16" };
+    },
+  };
+  const flow = createPublishPromptFlow({ publisher, userStore });
+  const USER = "5511988887777@s.whatsapp.net";
+  const payload = {
+    status: "done",
+    result: { tools: [{ repo: { url: "https://github.com/acme/cheip-os" }, verdict: { level: "green" } }] },
+  };
+  const replies = [];
+  const reply = async (text, opts) => replies.push({ text, opts });
+
+  flow.offerFromEvaluation(payload, { chatId: GROUP, requesterJid: USER });
+  await flow.handleMessage({ chatId: GROUP, authorId: USER, text: "sim", reply });
+
+  // Frase comum e telefone nao devem salvar lixo nem publicar
+  const ignored1 = await flow.handleMessage({ chatId: GROUP, authorId: USER, text: "opa ja mando aqui", reply });
+  assert.equal(ignored1.handled, false);
+  const ignored2 = await flow.handleMessage({ chatId: GROUP, authorId: USER, text: "5511988887777", reply });
+  assert.equal(ignored2.handled, false);
+  assert.equal(userStore.get(USER), null);
+  assert.equal(published.length, 0);
+
+  // Frase contendo @usuario explicito extrai corretamente e persiste no SQLite
+  const ok = await flow.handleMessage({ chatId: GROUP, authorId: USER, text: "meu github e @dev-gabs", reply });
+  assert.equal(ok.reason, "published_after_github");
+  assert.equal(userStore.get(USER), "dev-gabs");
+  assert.equal(published[0].suggestedBy, "dev-gabs");
+
+  // Remove do SQLite
+  userStore.remove(USER);
+  assert.equal(userStore.get(USER), null);
+  db.close();
+});
+
+test("createDevpediaPublisher nao vaza caminho interno da chave privada e faz coalescing de token", async () => {
+  const pubBroken = createDevpediaPublisher({
+    config: { enabled: true, appId: "123", appPrivateKeyPath: "/segredo/inexistente/key.pem", repo: "ApenasGabs/devpedia" },
+    logger: silent,
+  });
+  const failRes = await pubBroken.publish({ repoUrl: "acme/tool" });
+  assert.equal(failRes.status, "failed");
+  assert.equal(failRes.error, "GitHub App auth error");
+  assert.doesNotMatch(failRes.error, /\/segredo\//);
+
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  let tokenExchanges = 0;
+  const fetchFn = async (url, init = {}) => {
+    if (url.endsWith("/installation")) {
+      await new Promise((r) => setTimeout(r, 15));
+      return json({ id: 55 });
+    }
+    if (url.endsWith("/access_tokens")) {
+      tokenExchanges += 1;
+      return json({ token: "ghs_shared", expires_at: "invalid-date" });
+    }
+    if (url.startsWith("https://api.github.com/repos/acme/")) {
+      const name = url.split("/").pop();
+      return json({ html_url: `https://github.com/acme/${name}`, description: "Tool", private: false });
+    }
+    if (url.startsWith(DEVPEDIA_ISSUES) && (init.method || "GET") === "GET") return json([]);
+    if (url === DEVPEDIA_ISSUES && init.method === "POST") return json({ number: 80, html_url: "https://github.com/ApenasGabs/devpedia/issues/80" }, 201);
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+  const pub = createDevpediaPublisher({
+    config: { enabled: true, appId: "123", appPrivateKey: privateKey, repo: "ApenasGabs/devpedia" },
+    fetchFn,
+    logger: silent,
+  });
+  const [a, b] = await Promise.all([pub.publish({ repoUrl: "acme/tool-a" }), pub.publish({ repoUrl: "acme/tool-b" })]);
+  assert.equal(a.status, "created");
+  assert.equal(b.status, "created");
+  assert.equal(tokenExchanges, 1);
 });

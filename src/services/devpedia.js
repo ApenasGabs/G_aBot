@@ -253,16 +253,30 @@ const base64url = (value) =>
  * Autenticacao GitHub App nativa (RS256 JWT + installation token com cache).
  * Zero dependencias externas; renova o token automaticamente 60s antes de expirar.
  */
-export const createGitHubAppAuth = ({ appId, privateKey = "", privateKeyPath = "", repo, fetchFn = fetch, now = () => Date.now() }) => {
+export const createGitHubAppAuth = ({
+  appId,
+  privateKey = "",
+  privateKeyPath = "",
+  repo,
+  fetchFn = fetch,
+  logger = console,
+  now = () => Date.now(),
+}) => {
   let cachedPem = null;
   let cachedToken = null;
   let expiresAtMs = 0;
+  let inFlightToken = null;
 
   const loadPem = () => {
     if (cachedPem) return cachedPem;
-    const raw = privateKey ? privateKey.replace(/\\n/g, "\n") : readFileSync(privateKeyPath, "utf8");
-    cachedPem = raw.trim();
-    return cachedPem;
+    try {
+      const raw = privateKey ? privateKey.replace(/\\n/g, "\n") : readFileSync(privateKeyPath, "utf8");
+      cachedPem = raw.trim();
+      return cachedPem;
+    } catch (err) {
+      logger.warn?.(`[Devpedia] Falha ao carregar chave privada do GitHub App: ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error("GitHub App auth error");
+    }
   };
 
   const signJwt = () => {
@@ -270,19 +284,24 @@ export const createGitHubAppAuth = ({ appId, privateKey = "", privateKeyPath = "
     const header = base64url({ alg: "RS256", typ: "JWT" });
     const payload = base64url({ iss: String(appId), iat: nowSec - 60, exp: nowSec + 540 });
     const input = `${header}.${payload}`;
-    const signer = createSign("RSA-SHA256");
-    signer.update(input);
-    const sig = signer
-      .sign(loadPem())
-      .toString("base64")
-      .replace(/=/g, "")
-      .replace(/\+/g, "-")
-      .replace(/\//g, "_");
-    return `${input}.${sig}`;
+    try {
+      const signer = createSign("RSA-SHA256");
+      signer.update(input);
+      const sig = signer
+        .sign(loadPem())
+        .toString("base64")
+        .replace(/=/g, "")
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_");
+      return `${input}.${sig}`;
+    } catch (err) {
+      if (err instanceof Error && err.message === "GitHub App auth error") throw err;
+      logger.warn?.(`[Devpedia] Falha ao assinar JWT do GitHub App: ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error("GitHub App auth error");
+    }
   };
 
-  const getToken = async () => {
-    if (cachedToken && now() < expiresAtMs - 60_000) return cachedToken;
+  const exchangeToken = async () => {
     const jwt = signJwt();
     const headers = {
       Accept: "application/vnd.github+json",
@@ -304,8 +323,19 @@ export const createGitHubAppAuth = ({ appId, privateKey = "", privateKeyPath = "
     if (!tokRes.ok) throw new Error(`GitHub App token HTTP ${tokRes.status}`);
     const tok = await tokRes.json();
     cachedToken = tok.token;
-    expiresAtMs = tok.expires_at ? Date.parse(tok.expires_at) : now() + 50 * 60_000;
+    const parsedExp = tok.expires_at ? Date.parse(tok.expires_at) : NaN;
+    expiresAtMs = Number.isFinite(parsedExp) ? parsedExp : now() + 50 * 60_000;
     return cachedToken;
+  };
+
+  const getToken = async () => {
+    if (cachedToken && now() < expiresAtMs - 60_000) return cachedToken;
+    if (!inFlightToken) {
+      inFlightToken = exchangeToken().finally(() => {
+        inFlightToken = null;
+      });
+    }
+    return inFlightToken;
   };
 
   return { getToken, signJwt };
@@ -327,6 +357,7 @@ export const createDevpediaPublisher = ({ config, fetchFn = fetch, logger = cons
         privateKeyPath: config.appPrivateKeyPath,
         repo: config.repo,
         fetchFn,
+        logger,
         now,
       })
     : null;
@@ -547,6 +578,36 @@ const CONFIRM_NO_RE = /^(?:n[aã]o|n|nao|cancelar|cancela|deixa|ignorar|no|👎|
 const SKIP_GITHUB_RE = /^(?:pular|pula|sem|anonimo|an[oô]nimo|nenhum|skip)[!.?\s]*$/i;
 
 /**
+ * Extrai um login GitHub de uma resposta em `awaiting_github` sem sequestrar conversas normais do grupo:
+ * - Aceita `@usuario` ou `https://github.com/usuario` explicito em qualquer ponto da mensagem.
+ * - Aceita token unico sem espacos apenas se nao comecar com `!`, nao for URL e nao for numero de telefone (>=7 digitos).
+ * - Retorna `{ kind: "login", login }`, `{ kind: "invalid" }` (quando tentou informar `@...` ou `github.com/...` invalido) ou `{ kind: "ignore" }`.
+ */
+const extractGithubLoginFromReply = (text) => {
+  const trimmed = String(text || "").trim();
+  if (!trimmed || trimmed.startsWith("!")) return { kind: "ignore" };
+
+  const urlMatch = trimmed.match(/(?:https?:\/\/)?(?:www\.)?github\.com\/([^\s/?#]+)/i);
+  if (urlMatch) {
+    const login = normalizeGithubLogin(urlMatch[1]);
+    return login ? { kind: "login", login } : { kind: "invalid" };
+  }
+
+  const mentionMatch = trimmed.match(/(?:^|\s)@([^\s,.;!?]+)/);
+  if (mentionMatch) {
+    const login = normalizeGithubLogin(mentionMatch[1]);
+    return login ? { kind: "login", login } : { kind: "invalid" };
+  }
+
+  // Sem @ e sem github.com: so considera se for um unico token (ex.: "ApenasGabs"), nunca frase ou telefone/URL.
+  if (/\s/.test(trimmed) || /^https?:\/\//i.test(trimmed) || /^\+?\d{7,}$/.test(trimmed)) {
+    return { kind: "ignore" };
+  }
+  const login = normalizeGithubLogin(trimmed);
+  return login ? { kind: "login", login } : { kind: "ignore" };
+};
+
+/**
  * Fluxo interativo no WhatsApp:
  * 1) Ao receber avaliacao valida, pergunta mencionando o remetente se deseja publicar no DevPedia.
  * 2) Ao confirmar pela 1a vez (sem @github salvo), pergunta o @usuario-do-github e salva permanentemente.
@@ -671,11 +732,13 @@ export const createPublishPromptFlow = ({
         await reply(msg || "📚 Publicado no DevPedia sem crédito de usuário.");
         return { handled: true, reason: "published_without_github" };
       }
-      const login = normalizeGithubLogin(trimmed.split(/\s+/)[0]);
-      if (!login) {
+      const parsed = extractGithubLoginFromReply(trimmed);
+      if (parsed.kind === "ignore") return { handled: false };
+      if (parsed.kind === "invalid") {
         await reply("❌ Não reconheci esse usuário do GitHub. Envie no formato *@usuario* (ou digite *pular* / *cancelar*).");
         return { handled: true, reason: "github_retry" };
       }
+      const { login } = parsed;
       userStore.set(authorId, login);
       pending.delete(key);
       const msg = await publishTools(state.tools, login);
