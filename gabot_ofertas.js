@@ -106,7 +106,6 @@ async function main() {
 
   // Instancia unica: webhook (auto 🟢/🟡) e comando !publicar compartilham o cache anti-duplicata.
   const devpediaPublisher = createDevpediaPublisher({ config: DEVPEDIA_CONFIG });
-  console.log(`[Devpedia] Publicacao ${devpediaPublisher.enabled ? `ativa em ${DEVPEDIA_CONFIG.repo} (auto: ${DEVPEDIA_CONFIG.autoLevels.join(",") || "nenhum"})` : "desativada (DEVPEDIA_GITHUB_TOKEN ausente)"}`);
 
   if (BOT_CONFIG.healthPort > 0) {
     healthHttpServer = await startHealthAndAdminServer({
