@@ -254,6 +254,7 @@ export async function initWhatsappBot({
   logsGroupsDir,
   logsUsersDir,
   devpediaPublisher = null,
+  devpediaFlow = null,
   createSocket = makeWASocket,
   fetchVersion = null,
   fetchWaWebVersion = fetchLatestWaWebVersion,
@@ -864,10 +865,16 @@ export async function initWhatsappBot({
               messageId: msg.key.id,
               authorId,
               text,
-              reply: (replyText) => client.sendMessage(chatId, { text: replyText }, { quoted: quotedMsg }),
+              reply: (replyText, opts = {}) =>
+                client.sendMessage(
+                  chatId,
+                  { text: replyText, ...(opts?.mentions?.length ? { mentions: opts.mentions } : {}) },
+                  { quoted: quotedMsg },
+                ),
               config: SOMMELIER_CONFIG,
               limiter: sommelierLimiter,
               publisher: devpediaPublisher,
+              publishFlow: devpediaFlow,
             }).catch((err) => console.warn("[Sommelier] Falha ao tratar mensagem:", err?.message || err));
             continue;
           }
@@ -1309,7 +1316,7 @@ export async function initWhatsappBot({
       await client.sendMessage(BOT_CONFIG.adminGroupId, { text });
       return { ok: true };
     },
-    sendGroupReply: async (jid, text, quoted = null) => {
+    sendGroupReply: async (jid, text, quoted = null, opts = {}) => {
       if (!client || !ready) {
         return { ok: false, error: "Sessao WhatsApp reconectando ou offline." };
       }
@@ -1321,7 +1328,8 @@ export async function initWhatsappBot({
             },
           }
         : undefined;
-      await client.sendMessage(jid, { text }, options);
+      const content = opts?.mentions?.length ? { text, mentions: opts.mentions } : { text };
+      await client.sendMessage(jid, content, options);
       return { ok: true, to: jid };
     },
     sendDirectMessage: async (targetJid, text) => {

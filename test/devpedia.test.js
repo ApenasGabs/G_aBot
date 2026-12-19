@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 import {
   buildDevpediaIssue,
   buildPublishReply,
   createDevpediaPublisher,
+  createGithubUserStore,
+  createPublishPromptFlow,
   extractIssueLink,
+  inferDevpediaMetadata,
+  normalizeGithubLogin,
   normalizeGithubRepo,
+  parseGithubCommand,
   parsePublishCommand,
   publishFromEvaluation,
   sanitizeText,
@@ -360,4 +365,183 @@ test("rota do webhook chama onSommelierResult so apos entrega e ignora falhas de
     console.warn = originalWarn;
     await srv.close();
   }
+});
+
+test("normalizeGithubLogin, parseGithubCommand e inferDevpediaMetadata", () => {
+  assert.equal(normalizeGithubLogin("@ApenasGabs"), "ApenasGabs");
+  assert.equal(normalizeGithubLogin("https://github.com/octo-cat/"), "octo-cat");
+  assert.equal(normalizeGithubLogin("../evil--user"), null);
+  assert.equal(normalizeGithubLogin("settings"), null);
+
+  assert.deepEqual(parseGithubCommand("!github"), { action: "show" });
+  assert.deepEqual(parseGithubCommand("!github @octo-cat"), { action: "set", login: "octo-cat" });
+  assert.deepEqual(parseGithubCommand("!github limpar"), { action: "clear" });
+  assert.equal(parseGithubCommand("!github a--b")?.action, "invalid");
+
+  const meta = inferDevpediaMetadata({
+    name: "my-mcp-server",
+    description: "Self-hosted MCP server for AI agents running locally with Docker",
+    topics: ["mcp", "docker"],
+    license: "MIT",
+  });
+  assert.equal(meta.category, "MCP & Servidores de Agentes");
+  assert.ok(meta.tags.includes("open-source"));
+  assert.ok(meta.tags.includes("self-hosted"));
+  assert.ok(meta.tags.includes("docker"));
+  assert.ok(meta.tags.includes("mcp-server"));
+
+  const issue = buildDevpediaIssue({
+    repo: normalizeGithubRepo("acme/my-mcp-server"),
+    description: "Servidor MCP",
+    verdictLevel: "green",
+    suggestedBy: "@ApenasGabs",
+    category: meta.category,
+    tags: meta.tags,
+  });
+  assert.match(issue.body, /### Categoria principal\n\nMCP & Servidores de Agentes/);
+  assert.match(issue.body, /- \[x\] open-source/);
+  assert.match(issue.body, /### Sugerido por\n\n@ApenasGabs/);
+});
+
+test("createDevpediaPublisher autentica via GitHub App (JWT RS256 + installation token com cache)", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+
+  const calls = [];
+  const fetchFn = async (url, init = {}) => {
+    calls.push({ url, method: init.method || "GET", auth: init.headers?.Authorization || "" });
+    if (url.endsWith("/repos/ApenasGabs/devpedia/installation")) return json({ id: 999 });
+    if (url.endsWith("/app/installations/999/access_tokens")) {
+      return json({ token: "ghs_app_token", expires_at: new Date(Date.now() + 3600_000).toISOString() });
+    }
+    if (url === "https://api.github.com/repos/acme/tool") {
+      return json({
+        html_url: "https://github.com/acme/tool",
+        description: "Self-hosted Docker tool",
+        topics: ["docker"],
+        license: { spdx_id: "MIT" },
+        private: false,
+      });
+    }
+    if (url.startsWith(DEVPEDIA_ISSUES) && (init.method || "GET") === "GET") return json([]);
+    if (url === DEVPEDIA_ISSUES && init.method === "POST") {
+      const payload = JSON.parse(init.body);
+      assert.match(payload.body, /### Sugerido por\n\n@ApenasGabs/);
+      assert.match(payload.body, /- \[x\] open-source/);
+      return json({ number: 77, html_url: "https://github.com/ApenasGabs/devpedia/issues/77" }, 201);
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const pub = createDevpediaPublisher({
+    config: { enabled: true, appId: "12345", appPrivateKey: privateKey, repo: "ApenasGabs/devpedia" },
+    fetchFn,
+    logger: silent,
+  });
+  assert.equal(pub.authMode, "github_app");
+  const res = await pub.publish({ repoUrl: "acme/tool", suggestedBy: "ApenasGabs" });
+  assert.equal(res.status, "created");
+  assert.equal(res.number, 77);
+  // Installation token foi usado nas chamadas de repo/issues e cacheado (apenas 1 exchange)
+  assert.equal(calls.filter((c) => c.url.includes("/access_tokens")).length, 1);
+  assert.ok(calls.filter((c) => c.url.includes("/repos/acme/tool")).every((c) => c.auth === "Bearer ghs_app_token"));
+});
+
+test("createPublishPromptFlow pergunta com mencao, pede @github so na 1a vez e salva para as proximas", async () => {
+  const publishedCalls = [];
+  const publisher = {
+    enabled: true,
+    publish: async (args) => {
+      publishedCalls.push(args);
+      return { status: "created", name: "cheip-os", number: 15, url: "https://github.com/ApenasGabs/devpedia/issues/15" };
+    },
+  };
+  const userStore = createGithubUserStore();
+  const flow = createPublishPromptFlow({ publisher, userStore });
+  const USER = "5511999990000@s.whatsapp.net";
+  const payload = {
+    status: "done",
+    result: {
+      source: { kind: "instagram", url: "https://www.instagram.com/reel/abc/" },
+      tools: [{ repo: { url: "https://github.com/acme/cheip-os", description: "OS for old phones" }, verdict: { level: "yellow" } }],
+    },
+  };
+
+  // 1) Avaliacao concluida: pergunta mencionando o autor sem publicar ainda
+  const offer1 = flow.offerFromEvaluation(payload, { chatId: GROUP, requesterJid: USER });
+  assert.ok(offer1);
+  assert.deepEqual(offer1.mentions, [USER]);
+  assert.match(offer1.text, /@5511999990000/);
+  assert.equal(publishedCalls.length, 0);
+
+  // 2) Participante responde "sim" pela 1a vez -> bot pede @usuario-do-github
+  const replies = [];
+  const reply = async (text, opts) => replies.push({ text, opts });
+  const r1 = await handleSommelierMessage({
+    chatId: GROUP,
+    messageId: "M1",
+    authorId: USER,
+    text: "sim",
+    reply,
+    config: sommelierConfig,
+    limiter: () => true,
+    publisher,
+    publishFlow: flow,
+  });
+  assert.equal(r1.reason, "asked_github");
+  assert.equal(publishedCalls.length, 0);
+  assert.match(replies.at(-1).text, /@usuario-do-github/);
+
+  // 3) Participante informa "@ApenasGabs" -> salva e publica com suggestedBy
+  const r2 = await handleSommelierMessage({
+    chatId: GROUP,
+    messageId: "M2",
+    authorId: USER,
+    text: "@ApenasGabs",
+    reply,
+    config: sommelierConfig,
+    limiter: () => true,
+    publisher,
+    publishFlow: flow,
+  });
+  assert.equal(r2.reason, "published_after_github");
+  assert.equal(publishedCalls.length, 1);
+  assert.equal(publishedCalls[0].suggestedBy, "ApenasGabs");
+  assert.equal(userStore.get(USER), "ApenasGabs");
+
+  // 4) Segunda vez: oferta ja menciona "@ApenasGabs" e ao dizer "sim" publica direto sem perguntar de novo
+  const offer2 = flow.offerFromEvaluation(payload, { chatId: GROUP, requesterJid: USER });
+  assert.match(offer2.text, /@ApenasGabs/);
+  const r3 = await handleSommelierMessage({
+    chatId: GROUP,
+    messageId: "M3",
+    authorId: USER,
+    text: "sim",
+    reply,
+    config: sommelierConfig,
+    limiter: () => true,
+    publisher,
+    publishFlow: flow,
+  });
+  assert.equal(r3.reason, "published_with_saved_github");
+  assert.equal(publishedCalls.length, 2);
+  assert.equal(publishedCalls[1].suggestedBy, "ApenasGabs");
+
+  // 5) Comando !github atualiza o login salvo
+  const r4 = await handleSommelierMessage({
+    chatId: GROUP,
+    messageId: "M4",
+    authorId: USER,
+    text: "!github @novo-dev",
+    reply,
+    config: sommelierConfig,
+    limiter: () => true,
+    publisher,
+    publishFlow: flow,
+  });
+  assert.equal(r4.reason, "github_saved");
+  assert.equal(userStore.get(USER), "novo-dev");
 });

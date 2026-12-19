@@ -96,9 +96,19 @@ export const SOMMELIER_CONFIG = {
 
 const VERDICT_LEVELS = ["green", "yellow", "red"];
 
+const devpediaAppId = (process.env.DEVPEDIA_APP_ID || "").trim();
+const devpediaAppPrivateKey = (process.env.DEVPEDIA_APP_PRIVATE_KEY || "").trim();
+const devpediaAppPrivateKeyPath = (process.env.DEVPEDIA_APP_PRIVATE_KEY_PATH || "").trim();
+const devpediaGithubToken = (process.env.DEVPEDIA_GITHUB_TOKEN || "").trim();
+
 export const DEVPEDIA_CONFIG = {
-  enabled: process.env.DEVPEDIA_ENABLED !== "false" && Boolean((process.env.DEVPEDIA_GITHUB_TOKEN || "").trim()),
-  token: (process.env.DEVPEDIA_GITHUB_TOKEN || "").trim(),
+  enabled:
+    process.env.DEVPEDIA_ENABLED !== "false" &&
+    Boolean((devpediaAppId && (devpediaAppPrivateKey || devpediaAppPrivateKeyPath)) || devpediaGithubToken),
+  appId: devpediaAppId,
+  appPrivateKey: devpediaAppPrivateKey,
+  appPrivateKeyPath: devpediaAppPrivateKeyPath,
+  token: devpediaGithubToken,
   repo: (process.env.DEVPEDIA_REPO || "ApenasGabs/devpedia").trim(),
   autoLevels: (process.env.DEVPEDIA_AUTO_LEVELS || "green,yellow")
     .split(",")

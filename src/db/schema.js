@@ -106,6 +106,12 @@ export function setupDatabase(db) {
       value TEXT NOT NULL,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS devpedia_github_users (
+      participant_jid TEXT PRIMARY KEY,
+      github_login TEXT NOT NULL,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
   `);
 
   const userColumns = db.prepare("PRAGMA table_info(users)").all();
