@@ -101,6 +101,18 @@ const devpediaAppPrivateKey = (process.env.DEVPEDIA_APP_PRIVATE_KEY || "").trim(
 const devpediaAppPrivateKeyPath = (process.env.DEVPEDIA_APP_PRIVATE_KEY_PATH || "").trim();
 const devpediaGithubToken = (process.env.DEVPEDIA_GITHUB_TOKEN || "").trim();
 
+const parseCsvList = (raw) =>
+  String(raw || "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+const approverJidsFromEnv = parseCsvList(process.env.DEVPEDIA_APPROVER_JIDS);
+const defaultApproverJids =
+  approverJidsFromEnv.length > 0
+    ? approverJidsFromEnv
+    : parseCsvList(process.env.BOT_PHONE_NUMBER);
+
 export const DEVPEDIA_CONFIG = {
   enabled:
     process.env.DEVPEDIA_ENABLED !== "false" &&
@@ -110,10 +122,52 @@ export const DEVPEDIA_CONFIG = {
   appPrivateKeyPath: devpediaAppPrivateKeyPath,
   token: devpediaGithubToken,
   repo: (process.env.DEVPEDIA_REPO || "ApenasGabs/devpedia").trim(),
+  siteUrl: (process.env.DEVPEDIA_SITE_URL || "https://devpedia-pi.vercel.app").trim().replace(/\/+$/, ""),
+  directPublish: process.env.DEVPEDIA_DIRECT_PUBLISH !== "false",
+  approverJids: defaultApproverJids,
   autoLevels: (process.env.DEVPEDIA_AUTO_LEVELS || "green,yellow")
     .split(",")
     .map((level) => level.trim().toLowerCase())
     .filter((level) => VERDICT_LEVELS.includes(level)),
+};
+
+const anytypeApiKey = (process.env.DEVPEDIA_ANYTYPE_API_KEY || process.env.ANYTYPE_API_KEY || "").trim();
+const anytypeSpaceId = (
+  process.env.DEVPEDIA_ANYTYPE_SPACE_ID ||
+  process.env.ANYTYPE_SPACE_ID ||
+  "bafyreiesudr3yvac65l3vtyfyu7oesc6cpkr2p5cluqhnhjgvch5shuugy.n5psirv676ui"
+).trim();
+
+export const DEVPEDIA_ANYTYPE_CONFIG = {
+  enabled: process.env.DEVPEDIA_ANYTYPE_ENABLED !== "false" && Boolean(anytypeApiKey && anytypeSpaceId),
+  apiUrl: (process.env.DEVPEDIA_ANYTYPE_API_URL || process.env.ANYTYPE_API_URL || "http://172.17.0.1:31009")
+    .trim()
+    .replace(/\/+$/, ""),
+  apiKey: anytypeApiKey,
+  apiVersion: (process.env.DEVPEDIA_ANYTYPE_API_VERSION || "2025-11-08").trim(),
+  spaceId: anytypeSpaceId,
+  typeKey: (process.env.DEVPEDIA_ANYTYPE_TYPE_KEY || "avaliacao_devpedia").trim(),
+  pollIntervalMs: Math.max(10_000, parseInt(process.env.DEVPEDIA_ANYTYPE_POLL_MS || "60000", 10) || 60_000),
+  statusPropertyKey: "review_status",
+  statusKeys: {
+    ready: "pronto_revisao",
+    awaiting: "aguardando_aprovacao",
+    published: "publicado",
+    rejected: "rejeitado",
+    error: "erro",
+  },
+  statusTagIds: {
+    pronto_revisao:
+      process.env.DEVPEDIA_ANYTYPE_TAG_PRONTO || "bafyreigauhpm27uzf3wiizdg6knchdfqv57bjp6ae347kbvp37ikybe74a",
+    aguardando_aprovacao:
+      process.env.DEVPEDIA_ANYTYPE_TAG_AGUARDANDO || "bafyreia3omxlhwzf2joy343ciotcxvann6xktxtnedllqm6776bucvgclu",
+    publicado:
+      process.env.DEVPEDIA_ANYTYPE_TAG_PUBLICADO || "bafyreigfqmamoqjilltqyemwzqx73xvdk3kkmo3t344h4f5q3lscjoh2tq",
+    rejeitado:
+      process.env.DEVPEDIA_ANYTYPE_TAG_REJEITADO || "bafyreied6hv2sowfuxc6vd6bul5wgus25hrjymdqc75faja62hwlq7ipqi",
+    erro:
+      process.env.DEVPEDIA_ANYTYPE_TAG_ERRO || "bafyreibx7psteoufzp2ntks4mgmvubb6uiemvqrgw2wuayo2q3y7lxni4u",
+  },
 };
 
 export const BACKUP_CONFIG = {
