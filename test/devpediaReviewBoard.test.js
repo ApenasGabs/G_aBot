@@ -19,6 +19,7 @@ import {
   isAuthorizedApprover,
   parseIssueNumber,
   parseReviewCard,
+  parseTagsFromMarkdownSection,
   parseTagsList,
 } from "../src/services/devpediaReviewBoard.js";
 import { initWhatsappBot } from "../src/bot/whatsapp.js";
@@ -146,7 +147,9 @@ test("createDevpediaPublisher.approveAndEnrich atualiza tags, comenta curadoria 
     if (method === "GET" && url.endsWith("/issues/23")) {
       return jsonRes(200, {
         number: 23,
+        state: "open",
         title: "LichtFeld Studio",
+        labels: [{ name: "ferramenta" }],
         html_url: "https://github.com/ApenasGabs/devpedia/issues/23",
         body: "### Link principal\n\nhttps://github.com/acme/lichtfeld\n\n### Categoria principal\n\n_No response_\n\n### Tags\n\n_No response_",
       });
@@ -266,19 +269,23 @@ test("fluxo completo SQLite: poll envia consideracoes citando msg original, igno
   });
 
   const anytypePatches = [];
+  let currentStatusKey = "pronto_revisao";
   const fakeAnytype = {
     searchByType: async () => [
       {
         id: "card-19",
         name: "homelab-diagram",
-        properties: [{ key: "review_status", select: { key: "pronto_revisao" } }],
+        properties: [
+          { key: "review_status", select: { key: currentStatusKey } },
+          ...(currentStatusKey === "aguardando_aprovacao" ? [{ key: "whatsapp_msg_id", text: "bot-msg-1" }] : []),
+        ],
       },
     ],
     getObject: async () => ({
       id: "card-19",
       name: "homelab-diagram",
       properties: [
-        { key: "review_status", select: { key: "pronto_revisao" } },
+        { key: "review_status", select: { key: currentStatusKey } },
         { key: "github_issue", url: "https://github.com/ApenasGabs/devpedia/issues/19" },
         { key: "github_issue_number", number: 19 },
         { key: "devpedia_tags", text: "self-hosted, docker" },
@@ -289,6 +296,9 @@ test("fluxo completo SQLite: poll envia consideracoes citando msg original, igno
     }),
     updateProperties: async (id, properties) => {
       anytypePatches.push({ id, properties });
+      const statusProp = properties.find((p) => p.key === "review_status");
+      if (statusProp?.select === "tag-awaiting") currentStatusKey = "aguardando_aprovacao";
+      if (statusProp?.select === "tag-published") currentStatusKey = "publicado";
       return { ok: true };
     },
   };
@@ -348,10 +358,11 @@ test("fluxo completo SQLite: poll envia consideracoes citando msg original, igno
     /2026-12-22 muse: analisado\n2026-12-22 gabot: consideracoes enviadas/,
   );
 
-  // 2) Segundo poll nao duplica envio
+  // 2) Segundo poll nao duplica envio nem re-patcha card ja em aguardando_aprovacao
   const poll2 = await board.pollOnce();
   assert.equal(poll2.notified, 0);
-  assert.equal(poll2.skipped, 1);
+  assert.equal(poll2.reconciled, 0);
+  assert.equal(sentMessages.length, 1);
 
   // 3) Reacao 👍 de outro participante e ignorada
   const unauth = await board.handleReaction({
@@ -573,5 +584,338 @@ test("initWhatsappBot encaminha messages.reaction e reactionMessage e retorna me
   assert.equal(receivedReactions[1].emoji, "👎");
 
   controller.dispose();
+  db.close();
+});
+
+test("parseTagsFromMarkdownSection ignora prosa/tabelas/virgulas na evidencia e parseReviewCard ignora archived e normaliza emojis em headings", () => {
+  const tags = parseTagsFromMarkdownSection(
+    [
+      "Com base no README, sugiro estas tags:",
+      "- **self-hosted** — tem docker-compose.yml, roda no Dell",
+      "- `mcp-server` — expoe tools via stdio, SSE",
+      "- roda-local: funciona offline, sem nuvem",
+      "- [x] docker",
+      "| eixo | valor |",
+    ].join("\n"),
+  );
+  assert.deepEqual(tags, ["self-hosted", "mcp-server", "roda-local", "docker"]);
+
+  // Card arquivado deve ser ignorado
+  assert.equal(
+    parseReviewCard({
+      id: "archived-1",
+      archived: true,
+      properties: [{ key: "review_status", select: { key: "pronto_revisao" } }],
+    }),
+    null,
+  );
+
+  // Heading com emoji e dois-pontos funciona normalmente
+  const card = parseReviewCard({
+    id: "emoji-1",
+    name: "ToolX",
+    properties: [
+      { key: "review_status", select: { key: "pronto_revisao" } },
+      { key: "github_issue_number", number: 31 },
+    ],
+    markdown: "## 📝 Considerações:\nMuito bom para automação.\n\n## 🏷️ Tags sugeridas:\n- **cli** — interface de terminal, rapida",
+  });
+  assert.equal(card.considerations, "Muito bom para automação.");
+  assert.deepEqual(card.tags, ["cli"]);
+});
+
+test("approveAndEnrich bloqueia PRs e issues fechadas e adiciona label ferramenta se estiver faltando", async () => {
+  const calls = [];
+  const fetchFn = async (url, init = {}) => {
+    const method = init.method || "GET";
+    calls.push({ method, url, body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith("/issues/10")) {
+      return jsonRes(200, { number: 10, state: "open", pull_request: { url: "..." }, title: "PR #10", body: "" });
+    }
+    if (url.endsWith("/issues/11")) {
+      return jsonRes(200, { number: 11, state: "closed", title: "Closed", body: "" });
+    }
+    if (method === "GET" && url.endsWith("/issues/12")) {
+      return jsonRes(200, {
+        number: 12,
+        state: "open",
+        title: "NoToolLabel",
+        labels: [],
+        html_url: "https://github.com/ApenasGabs/devpedia/issues/12",
+        body: "### Link principal\n\nhttps://github.com/acme/x\n\n### Categoria principal\n\nBackend & APIs\n\n### Tags\n\n_No response_",
+      });
+    }
+    if (method === "PATCH" && url.endsWith("/issues/12")) return jsonRes(200, { number: 12 });
+    if (method === "GET" && url.includes("/issues/12/comments")) return jsonRes(200, []);
+    if (method === "POST" && url.endsWith("/issues/12/comments")) return jsonRes(201, { id: 55 });
+    if (method === "POST" && url.endsWith("/issues/12/labels")) return jsonRes(200, []);
+    throw new Error(`Unexpected ${method} ${url}`);
+  };
+
+  const publisher = createDevpediaPublisher({
+    config: { enabled: true, token: "ghp_test", repo: "ApenasGabs/devpedia" },
+    fetchFn,
+    logger: { log() {}, warn() {} },
+  });
+
+  const prRes = await publisher.approveAndEnrich({ issueNumber: 10, tags: ["cli"] });
+  assert.equal(prRes.status, "failed");
+  assert.match(prRes.error, /Pull Request/);
+
+  const closedRes = await publisher.approveAndEnrich({ issueNumber: 11, tags: ["cli"] });
+  assert.equal(closedRes.status, "failed");
+  assert.match(closedRes.error, /não está aberta/);
+
+  const okRes = await publisher.approveAndEnrich({ issueNumber: 12, tags: ["cli"], category: "Outra" });
+  assert.equal(okRes.status, "approved");
+  const labelCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/issues/12/labels"));
+  assert.deepEqual(labelCall.body.labels, ["ferramenta", "aprovado"]);
+  // Comentario reflete a categoria preservada da issue ("Backend & APIs"), nao a sobrescrita descartada
+  const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/issues/12/comments"));
+  assert.match(commentCall.body.body, /Backend & APIs/);
+  assert.doesNotMatch(commentCall.body.body, /Outra/);
+});
+
+test("reidratacao de aguardando_aprovacao, reconciliacao de PATCH falho, isolamento de erro no batch e preservacao de agent_log", async () => {
+  const db = new Database(":memory:");
+  setupDatabase(db);
+  const cardStore = createReviewCardStore(db);
+
+  // Simula card que ja foi enviado ao WhatsApp mas cujo PATCH anterior no Anytype falhou
+  cardStore.upsert({
+    anytypeObjectId: "card-reconcile",
+    issueNumber: 70,
+    toolName: "ReconcileTool",
+    status: "awaiting_approval",
+    whatsappChatId: "sommelier@g.us",
+    whatsappMsgId: "msg-70",
+    tags: ["cli"],
+  });
+
+  const patches = [];
+  let sendCount = 0;
+  let failGetObjectForRehydrated = false;
+
+  const board = createDevpediaReviewBoard({
+    anytypeConfig: ANYTYPE_CFG,
+    anytypeClient: {
+      searchByType: async () => [
+        {
+          id: "card-rehydrated",
+          name: "RehydratedTool",
+          properties: [
+            { key: "review_status", select: { key: "aguardando_aprovacao" } },
+            { key: "github_issue_number", number: 71 },
+            { key: "whatsapp_msg_id", text: "msg-71" },
+          ],
+        },
+        {
+          id: "card-reconcile",
+          name: "ReconcileTool",
+          properties: [
+            { key: "review_status", select: { key: "pronto_revisao" } },
+            { key: "github_issue_number", number: 70 },
+            { key: "agent_log", text: "2026-12-22 muse: criada" },
+          ],
+        },
+        {
+          id: "card-throw",
+          name: "ThrowTool",
+          properties: [{ key: "review_status", select: { key: "pronto_revisao" } }],
+        },
+        {
+          id: "card-after-throw",
+          name: "AfterThrowTool",
+          properties: [{ key: "review_status", select: { key: "pronto_revisao" } }],
+        },
+      ],
+      getObject: async (id) => {
+        if (id === "card-rehydrated") {
+          if (failGetObjectForRehydrated) throw new Error("Anytype timeout");
+          return {
+            id,
+            name: "RehydratedTool",
+            properties: [
+              { key: "review_status", select: { key: "aguardando_aprovacao" } },
+              { key: "github_issue_number", number: 71 },
+              { key: "whatsapp_msg_id", text: "msg-71" },
+              { key: "devpedia_tags", text: "docker" },
+            ],
+            markdown: "## Considerações\nReidratado com sucesso.",
+          };
+        }
+        return {
+          id,
+          name: id,
+          properties: [
+            { key: "review_status", select: { key: "pronto_revisao" } },
+            { key: "github_issue_number", number: id === "card-throw" ? 72 : 73 },
+          ],
+          markdown: "## Considerações\nTeste batch.",
+        };
+      },
+      updateProperties: async (id, properties) => {
+        patches.push({ id, properties });
+      },
+    },
+    publisher: {
+      enabled: true,
+      approveAndEnrich: async ({ issueNumber, tags }) => ({
+        status: "approved",
+        issueNumber,
+        name: "RehydratedTool",
+        slug: "rehydratedtool",
+        devpediaUrl: "https://devpedia-pi.vercel.app/#/ferramenta/rehydratedtool",
+        tags,
+        radar: "",
+      }),
+    },
+    cardStore,
+    approverJids: ["5519971271952"],
+    resolveGroupId: async () => "sommelier@g.us",
+    sendGroupReply: async (chatId, text, quoted) => {
+      sendCount++;
+      if (text.includes("card-throw")) throw new Error("Socket blip");
+      return { ok: true, to: chatId, messageId: `sent-${sendCount}`, quoted };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  const polled = await board.pollOnce();
+  assert.equal(polled.rehydrated, 1);
+  assert.equal(polled.reconciled, 1);
+  assert.equal(polled.errors, 1);
+  assert.equal(polled.notified, 1); // card-after-throw continuou mesmo apos excecao no card-throw
+  assert.ok(cardStore.getByMessage("sommelier@g.us", "msg-71"));
+
+  // Aprovar card reidratado com falha transitoria de getObject NAO deve sobrescrever agent_log com string vazia
+  failGetObjectForRehydrated = true;
+  let lastQuoted = null;
+  const boardWithCapture = createDevpediaReviewBoard({
+    anytypeConfig: ANYTYPE_CFG,
+    anytypeClient: {
+      getObject: async () => {
+        throw new Error("transient");
+      },
+      updateProperties: async (id, properties) => {
+        patches.push({ id, properties });
+      },
+    },
+    publisher: {
+      enabled: true,
+      approveAndEnrich: async ({ issueNumber, tags }) => ({
+        status: "approved",
+        issueNumber,
+        name: "RehydratedTool",
+        slug: "rehydratedtool",
+        devpediaUrl: "https://devpedia-pi.vercel.app/#/ferramenta/rehydratedtool",
+        tags,
+        radar: "",
+      }),
+    },
+    cardStore,
+    approverJids: ["5519971271952"],
+    resolveGroupId: async () => "sommelier@g.us",
+    sendGroupReply: async (_chatId, _text, quoted) => {
+      lastQuoted = quoted;
+      return { ok: true, messageId: "confirm-71" };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  const res = await boardWithCapture.handleReaction({
+    chatId: "sommelier@g.us",
+    targetMessageId: "msg-71",
+    emoji: "👍",
+    participant: "5519971271952@s.whatsapp.net",
+  });
+  assert.equal(res.reason, "published");
+  // Quoted reply na mensagem do proprio bot usa fromMe: true
+  assert.equal(lastQuoted.fromMe, true);
+  // PATCH no Anytype nao enviou agent_log vazio quando getObject falhou
+  const lastPatch = patches.at(-1);
+  assert.equal(lastPatch.id, "card-rehydrated");
+  assert.equal(
+    lastPatch.properties.some((p) => p.key === "agent_log"),
+    false,
+  );
+
+  // start() recusa iniciar quando approverJids esta vazio (fail-closed)
+  const noApproverBoard = createDevpediaReviewBoard({
+    anytypeConfig: ANYTYPE_CFG,
+    anytypeClient: { searchByType: async () => [] },
+    publisher: { enabled: true },
+    approverJids: [],
+    logger: { log() {}, warn() {} },
+  });
+  assert.equal(noApproverBoard.start(), false);
+
+  db.close();
+});
+
+test("initWhatsappBot resolve @lid via lidMapping.getPNForLID, repassa fromMe em sendGroupReply e limpa messages.reaction no dispose", async () => {
+  const db = new Database(":memory:");
+  setupDatabase(db);
+  const listeners = new Map();
+  const removed = [];
+  const sentCalls = [];
+  const receivedReactions = [];
+
+  const fakeSock = {
+    user: { id: "5519999999999:1@s.whatsapp.net" },
+    signalRepository: {
+      lidMapping: {
+        getPNForLID: async (lid) => (lid === "424242@lid" ? "5519971271952@s.whatsapp.net" : null),
+      },
+    },
+    ev: {
+      on: (event, fn) => listeners.set(event, fn),
+      removeAllListeners: (event) => removed.push(event),
+    },
+    ws: { close: () => {} },
+    end: () => {},
+    sendMessage: async (jid, content, options) => {
+      sentCalls.push({ jid, content, options });
+      return { key: { id: "sent-lid-1" } };
+    },
+  };
+
+  const controller = await initWhatsappBot({
+    repo: { getAllActiveUsers: () => [] },
+    db,
+    authDir: "/tmp/nonexistent-auth-dir",
+    logsGroupsDir: "/tmp",
+    logsUsersDir: "/tmp",
+    onSommelierReaction: (evt) => receivedReactions.push(evt),
+    createSocket: () => fakeSock,
+    fetchVersion: async () => ({ version: [2, 3000, 100000], isLatest: true }),
+    authStateFactory: () => ({ state: { creds: {}, keys: {} }, saveCreds: async () => {} }),
+    startupWaitMs: 0,
+  });
+
+  await listeners.get("connection.update")({ connection: "open" });
+
+  await controller.sendGroupReply("sommelier@g.us", "Confirmado", {
+    messageId: "bot-own-msg",
+    fromMe: true,
+    text: "Original",
+  });
+  assert.equal(sentCalls[0].options.quoted.key.fromMe, true);
+  assert.equal(sentCalls[0].options.quoted.key.participant, undefined);
+
+  await listeners.get("messages.reaction")([
+    {
+      key: { remoteJid: "sommelier@g.us", id: "bot-own-msg" },
+      reaction: { text: "👍", key: { participant: "424242@lid", fromMe: false } },
+    },
+  ]);
+
+  assert.equal(receivedReactions.length, 1);
+  assert.equal(receivedReactions[0].participant, "424242@lid");
+  assert.equal(receivedReactions[0].participantAlt, "5519971271952@s.whatsapp.net");
+  assert.equal(isAuthorizedApprover(receivedReactions[0], ["5519971271952"]), true);
+
+  controller.dispose();
+  assert.ok(removed.includes("messages.reaction"));
   db.close();
 });

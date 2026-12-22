@@ -139,6 +139,7 @@ async function main() {
     cardStore: reviewCardStore,
     issueMsgStore: issueMessageStore,
     approverJids: DEVPEDIA_CONFIG.approverJids,
+    approverSource: DEVPEDIA_CONFIG.approverSource,
     resolveGroupId: async () => (wppClient?.getSommelierGroupId ? wppClient.getSommelierGroupId() : SOMMELIER_CONFIG.groupId || ""),
     sendGroupReply: async (chatId, text, quoted, opts) => {
       if (!wppClient?.sendGroupReply) {

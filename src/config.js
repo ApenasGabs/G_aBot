@@ -125,6 +125,12 @@ export const DEVPEDIA_CONFIG = {
   siteUrl: (process.env.DEVPEDIA_SITE_URL || "https://devpedia-pi.vercel.app").trim().replace(/\/+$/, ""),
   directPublish: process.env.DEVPEDIA_DIRECT_PUBLISH !== "false",
   approverJids: defaultApproverJids,
+  approverSource:
+    approverJidsFromEnv.length > 0
+      ? "DEVPEDIA_APPROVER_JIDS"
+      : defaultApproverJids.length > 0
+        ? "BOT_PHONE_NUMBER"
+        : "none",
   autoLevels: (process.env.DEVPEDIA_AUTO_LEVELS || "green,yellow")
     .split(",")
     .map((level) => level.trim().toLowerCase())

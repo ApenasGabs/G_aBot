@@ -335,6 +335,7 @@ export async function initWhatsappBot({
         sock.ev.removeAllListeners("connection.update");
         sock.ev.removeAllListeners("creds.update");
         sock.ev.removeAllListeners("messages.upsert");
+        sock.ev.removeAllListeners("messages.reaction");
       }
     } catch (err) {
       connLog(`Aviso ao remover listeners do socket antigo: ${err?.message || err}`);
@@ -686,6 +687,21 @@ export async function initWhatsappBot({
 
     const getSelfJids = () => [connectedJid, sock.user?.id, sock.user?.lid].filter(Boolean);
 
+    const resolveParticipantAlt = async (participant, participantAlt) => {
+      if (participantAlt) return participantAlt;
+      if (typeof participant === "string" && participant.endsWith("@lid")) {
+        const resolver = sock.signalRepository?.lidMapping?.getPNForLID;
+        if (typeof resolver === "function") {
+          try {
+            return (await resolver.call(sock.signalRepository.lidMapping, participant)) || "";
+          } catch {
+            return "";
+          }
+        }
+      }
+      return "";
+    };
+
     sock.ev.on("messages.reaction", async (reactions) => {
       if (disposed || myEpoch !== connectionEpoch || client !== sock) return;
       if (!ready || typeof onSommelierReaction !== "function" || !Array.isArray(reactions)) return;
@@ -696,13 +712,15 @@ export async function initWhatsappBot({
         const chatId = targetKey?.remoteJid || reaction?.key?.remoteJid || "";
         const targetMessageId = targetKey?.id || "";
         if (!chatId || !targetMessageId) continue;
+        const participant = reaction?.key?.participant || "";
+        const participantAlt = await resolveParticipantAlt(participant, reaction?.key?.participantAlt || "");
         void Promise.resolve(
           onSommelierReaction({
             chatId,
             targetMessageId,
             emoji: reaction?.text || "",
-            participant: reaction?.key?.participant || "",
-            participantAlt: reaction?.key?.participantAlt || "",
+            participant,
+            participantAlt,
             remoteJid: reaction?.key?.remoteJid || chatId,
             fromMe: Boolean(reaction?.key?.fromMe),
             selfJids: getSelfJids(),
@@ -723,13 +741,15 @@ export async function initWhatsappBot({
           const reactionMsg = msg.message.reactionMessage;
           const reactionChatId = reactionMsg.key?.remoteJid || msg.key?.remoteJid || "";
           if (reactionChatId) {
+            const participant = msg.key?.participant || "";
+            const participantAlt = await resolveParticipantAlt(participant, msg.key?.participantAlt || "");
             void Promise.resolve(
               onSommelierReaction({
                 chatId: reactionChatId,
                 targetMessageId: reactionMsg.key.id,
                 emoji: reactionMsg.text || "",
-                participant: msg.key?.participant || "",
-                participantAlt: msg.key?.participantAlt || "",
+                participant,
+                participantAlt,
                 remoteJid: msg.key?.remoteJid || reactionChatId,
                 fromMe: Boolean(msg.key?.fromMe),
                 selfJids: getSelfJids(),
@@ -1376,7 +1396,12 @@ export async function initWhatsappBot({
       const options = quoted?.messageId
         ? {
             quoted: {
-              key: { remoteJid: jid, id: quoted.messageId, participant: quoted.participant || undefined, fromMe: false },
+              key: {
+                remoteJid: jid,
+                id: quoted.messageId,
+                participant: quoted.fromMe ? undefined : quoted.participant || undefined,
+                fromMe: Boolean(quoted.fromMe),
+              },
               message: { conversation: quoted.text || "" },
             },
           }

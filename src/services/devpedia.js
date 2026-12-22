@@ -271,16 +271,19 @@ export const mergeIssueBodyFields = (body, { tags = [], category = "" } = {}) =>
   }
 
   const cleanCategory = sanitizeText(category, 80);
-  if (cleanCategory) {
-    const catSection = sections.find((s) => s.heading.toLowerCase() === "categoria principal");
-    if (catSection) {
-      const currentVal = catSection.lines.join("\n").trim();
-      if (!currentVal || currentVal === NO_RESPONSE) {
-        catSection.lines = ["", cleanCategory, ""];
-      }
-    } else {
-      sections.push({ heading: "Categoria principal", lines: ["", cleanCategory, ""] });
+  let effectiveCategory = "";
+  const catSection = sections.find((s) => s.heading.toLowerCase() === "categoria principal");
+  if (catSection) {
+    const currentVal = catSection.lines.join("\n").trim();
+    if ((!currentVal || currentVal === NO_RESPONSE) && cleanCategory) {
+      catSection.lines = ["", cleanCategory, ""];
+      effectiveCategory = cleanCategory;
+    } else if (currentVal && currentVal !== NO_RESPONSE) {
+      effectiveCategory = currentVal;
     }
+  } else if (cleanCategory) {
+    sections.push({ heading: "Categoria principal", lines: ["", cleanCategory, ""] });
+    effectiveCategory = cleanCategory;
   }
 
   const parts = [];
@@ -294,6 +297,7 @@ export const mergeIssueBodyFields = (body, { tags = [], category = "" } = {}) =>
   return {
     body: parts.join("\n\n"),
     tags: normalizedTags,
+    category: effectiveCategory,
   };
 };
 
@@ -656,6 +660,13 @@ export const createDevpediaPublisher = ({ config, fetchFn = fetch, logger = cons
     }
     try {
       const issue = await github(`/repos/${config.repo}/issues/${num}`);
+      if (issue?.pull_request) {
+        return { status: "failed", issueNumber: num, error: `Número #${num} pertence a um Pull Request, não a uma issue.` };
+      }
+      if (issue?.state && issue.state !== "open") {
+        return { status: "failed", issueNumber: num, error: `Issue #${num} não está aberta (estado: ${issue.state}).` };
+      }
+
       const merged = mergeIssueBodyFields(issue?.body || "", { tags, category });
       if (merged.body !== String(issue?.body || "").replace(/\r\n?/g, "\n").trim()) {
         await github(`/repos/${config.repo}/issues/${num}`, {
@@ -669,15 +680,18 @@ export const createDevpediaPublisher = ({ config, fetchFn = fetch, logger = cons
         : "";
       const commentBody = buildCuradoriaComment({
         tags: merged.tags,
-        category,
+        category: merged.category,
         radar: validRadar,
         considerations,
       });
       if (merged.tags.length > 0 || String(considerations || "").trim()) {
-        const comments = await github(`/repos/${config.repo}/issues/${num}/comments?per_page=100`);
-        const existing = Array.isArray(comments)
-          ? comments.find((c) => typeof c?.body === "string" && c.body.includes(CURADORIA_MARKER))
-          : null;
+        let existing = null;
+        for (let page = 1; page <= 5; page++) {
+          const comments = await github(`/repos/${config.repo}/issues/${num}/comments?per_page=100&page=${page}`);
+          if (!Array.isArray(comments) || comments.length === 0) break;
+          existing = comments.find((c) => typeof c?.body === "string" && c.body.includes(CURADORIA_MARKER)) || null;
+          if (existing || comments.length < 100) break;
+        }
         if (existing?.id) {
           await github(`/repos/${config.repo}/issues/comments/${existing.id}`, {
             method: "PATCH",
@@ -691,7 +705,15 @@ export const createDevpediaPublisher = ({ config, fetchFn = fetch, logger = cons
         }
       }
 
-      const labelsToAdd = [APPROVED_LABEL];
+      const existingLabelNames = new Set(
+        (Array.isArray(issue?.labels) ? issue.labels : [])
+          .map((l) => (typeof l === "string" ? l : l?.name))
+          .filter(Boolean)
+          .map((name) => String(name).toLowerCase()),
+      );
+      const labelsToAdd = [];
+      if (!existingLabelNames.has(TOOL_LABEL)) labelsToAdd.push(TOOL_LABEL);
+      labelsToAdd.push(APPROVED_LABEL);
       if (validRadar) labelsToAdd.push(`radar:${validRadar}`);
       await github(`/repos/${config.repo}/issues/${num}/labels`, {
         method: "POST",

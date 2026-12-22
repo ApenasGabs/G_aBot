@@ -85,7 +85,52 @@ export const parseIssueNumber = (propNumber, issueUrl) => {
   return null;
 };
 
-/** Converte texto de tags (CSV, linhas, bullets, checkboxes ou backticks) em lista limpa e unica. */
+/** Extrai tags apenas de linhas estruturadas (bullets/checkboxes) de uma secao markdown, ignorando prosa e evidencias. */
+export const parseTagsFromMarkdownSection = (sectionText) => {
+  const out = [];
+  const seen = new Set();
+  const add = (candidate) => {
+    const clean = sanitizeTag(candidate);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+
+  for (const line of String(sectionText || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const bulletMatch = trimmed.match(/^[-*•]\s*(?:\[[xX ]\]\s*)?(.+)$/);
+    if (!bulletMatch?.[1]) continue; // ignora prosa, frases introdutorias e tabelas
+    const content = bulletMatch[1].trim();
+
+    // 1) `- `self-hosted` — evidencia...`
+    const backtick = content.match(/^`([^`]+)`/);
+    if (backtick?.[1]) {
+      add(backtick[1]);
+      if (out.length >= MAX_TAGS) break;
+      continue;
+    }
+
+    // 2) `- **self-hosted** — evidencia...` ou `- **self-hosted**: ...`
+    const bold = content.match(/^\*\*([^*]+)\*\*/);
+    if (bold?.[1]) {
+      add(bold[1]);
+      if (out.length >= MAX_TAGS) break;
+      continue;
+    }
+
+    // 3) `- self-hosted: evidencia, com, virgulas` ou `- self-hosted — evidencia` ou `- self-hosted - evidencia`
+    const labeled = content.match(/^([a-z0-9à-ÿ_-]{2,40})(?:\s*(?:[:—–]|\s-\s)\s*.*)?$/i);
+    if (labeled?.[1]) {
+      add(labeled[1]);
+      if (out.length >= MAX_TAGS) break;
+      continue;
+    }
+  }
+  return out;
+};
+
+/** Converte texto da propriedade `devpedia_tags` (CSV, linhas, bullets, checkboxes ou backticks) em lista limpa e unica. */
 export const parseTagsList = (raw) => {
   const out = [];
   const seen = new Set();
@@ -107,16 +152,11 @@ export const parseTagsList = (raw) => {
   for (const line of String(raw || "").split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    // Linha de bullet com explicacao: "- `self-hosted` — roda local" ou "- self-hosted: roda local"
-    const backtickBullet = trimmed.match(/^[-*•]\s*(?:\[[xX ]\]\s*)?`([^`]+)`/);
-    if (backtickBullet?.[1]) {
-      add(backtickBullet[1]);
-      if (out.length >= MAX_TAGS) break;
-      continue;
-    }
-    const colonBullet = trimmed.match(/^[-*•]\s*(?:\[[xX ]\]\s*)?([a-z0-9à-ÿ_-]{2,40})\s*(?:[:—–-]\s+|$)/i);
-    if (colonBullet?.[1] && !trimmed.includes(",")) {
-      add(colonBullet[1]);
+    if (/^[-*•]\s*/.test(trimmed)) {
+      for (const tag of parseTagsFromMarkdownSection(trimmed)) {
+        add(tag);
+        if (out.length >= MAX_TAGS) break;
+      }
       if (out.length >= MAX_TAGS) break;
       continue;
     }
@@ -133,6 +173,8 @@ const normalizeHeading = (heading) =>
   String(heading || "")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
+    .replace(/^[^a-z0-9]+/i, "")
+    .replace(/[:\s]+$/g, "")
     .trim()
     .toLowerCase();
 
@@ -193,7 +235,7 @@ const findProperty = (obj, key) => {
 /** Converte um objeto retornado pela API do Anytype em uma estrutura normalizada de curadoria. */
 export const parseReviewCard = (anytypeObject) => {
   const obj = anytypeObject?.object?.id ? anytypeObject.object : anytypeObject;
-  if (!obj?.id) return null;
+  if (!obj?.id || obj.archived) return null;
 
   const statusProp = findProperty(obj, "review_status");
   const issueUrlProp = findProperty(obj, "github_issue");
@@ -210,7 +252,7 @@ export const parseReviewCard = (anytypeObject) => {
 
   const tagsFromProp = parseTagsList(tagsProp?.text || "");
   const tagsSection = extractMarkdownSection(markdown, ["tags sugeridas", "tags"]);
-  const tagsFromBody = tagsSection ? parseTagsList(tagsSection) : [];
+  const tagsFromBody = tagsSection ? parseTagsFromMarkdownSection(tagsSection) : [];
   const tags = [...new Set([...tagsFromProp, ...tagsFromBody])].slice(0, MAX_TAGS);
 
   const rawRadar = String(radarProp?.select?.key || radarProp?.select?.name || "")
@@ -496,7 +538,10 @@ export const createAnytypeClient = ({
     for (let page = 0; page < 10; page++) {
       const data = await request(`/v1/spaces/${encodeURIComponent(spaceId)}/search?offset=${offset}&limit=${limit}`, {
         method: "POST",
-        body: JSON.stringify({ types: [typeKey] }),
+        body: JSON.stringify({
+          types: [typeKey],
+          sort: { property_key: "last_modified_date", direction: "desc" },
+        }),
       });
       const items = Array.isArray(data?.data) ? data.data : [];
       results.push(...items);
@@ -532,6 +577,7 @@ export const createDevpediaReviewBoard = ({
   cardStore = createReviewCardStore(),
   issueMsgStore = createIssueMessageStore(),
   approverJids = [],
+  approverSource = "",
   resolveGroupId,
   sendGroupReply,
   logger = console,
@@ -565,44 +611,92 @@ export const createDevpediaReviewBoard = ({
   let pollTimer = null;
   const actionInFlight = new Set();
 
-  const patchCardStatus = async (objectId, statusKey, { whatsappMsgId = null, existingLog = "", logEntry = "" } = {}) => {
-    if (!client) return;
+  const patchCardStatus = async (
+    objectId,
+    statusKey,
+    { whatsappMsgId = null, existingLog = "", logEntry = "", updateLog = true } = {},
+  ) => {
+    if (!client) return false;
     const tagId = statusTagIds[statusKey];
     const props = [];
     if (tagId) props.push({ key: statusPropKey, select: tagId });
     if (whatsappMsgId) props.push({ key: "whatsapp_msg_id", text: String(whatsappMsgId) });
-    if (logEntry) props.push({ key: "agent_log", text: appendAgentLog(existingLog, logEntry, now) });
-    if (props.length === 0) return;
+    if (updateLog && logEntry) props.push({ key: "agent_log", text: appendAgentLog(existingLog, logEntry, now) });
+    if (props.length === 0) return false;
     try {
       await client.updateProperties(objectId, props);
+      return true;
     } catch (err) {
       logger.warn?.(`[DevpediaBoard] Falha ao atualizar card ${objectId} no Anytype:`, err?.message || err);
+      return false;
     }
   };
 
   const pollOnce = async () => {
-    if (!enabled || !client) return { checked: 0, notified: 0, skipped: 0, errors: 0 };
-    if (pollInFlight) return { checked: 0, notified: 0, skipped: 0, errors: 0, busy: true };
+    if (!enabled || !client) return { checked: 0, notified: 0, skipped: 0, errors: 0, rehydrated: 0, reconciled: 0 };
+    if (pollInFlight) return { checked: 0, notified: 0, skipped: 0, errors: 0, rehydrated: 0, reconciled: 0, busy: true };
     pollInFlight = true;
 
     let checked = 0;
     let notified = 0;
     let skipped = 0;
     let errors = 0;
+    let rehydrated = 0;
+    let reconciled = 0;
 
     try {
       const items = await client.searchByType(anytypeConfig.typeKey || "avaliacao_devpedia");
-      const readyItems = items.filter((item) => {
-        const parsed = parseReviewCard(item);
-        return parsed && parsed.statusKey === statusKeys.ready;
-      });
+      const parsedItems = items.map(parseReviewCard).filter(Boolean);
+      const readyItems = parsedItems.filter((c) => c.statusKey === statusKeys.ready);
+      const awaitingItems = parsedItems.filter((c) => c.statusKey === statusKeys.awaiting && c.whatsappMsgId);
       checked = readyItems.length;
 
-      for (const rawItem of readyItems) {
-        const objectId = String(rawItem?.id || "");
-        if (!objectId) continue;
+      // 1) Reidrata cards em aguardando_aprovacao se SQLite foi recriado/restaurado
+      for (const summary of awaitingItems) {
+        if (cardStore.getByObjectId(summary.objectId)) continue;
+        try {
+          const fullObj = await client.getObject(summary.objectId);
+          const card = parseReviewCard(fullObj);
+          if (!card || card.statusKey !== statusKeys.awaiting || !card.issueNumber || !card.whatsappMsgId) continue;
+          const originMsg = issueMsgStore.get(card.issueNumber);
+          const chatId = originMsg?.chatId || (typeof resolveGroupId === "function" ? await resolveGroupId() : "");
+          if (!chatId) continue;
+          cardStore.upsert({
+            anytypeObjectId: card.objectId,
+            issueNumber: card.issueNumber,
+            toolName: card.name,
+            issueUrl: card.issueUrl,
+            status: "awaiting_approval",
+            whatsappChatId: chatId,
+            whatsappMsgId: card.whatsappMsgId,
+            tags: card.tags,
+            category: card.category,
+            radar: card.radar,
+            considerations: card.considerations,
+          });
+          rehydrated++;
+        } catch (err) {
+          logger.warn?.(`[DevpediaBoard] Falha ao reidratar card ${summary.objectId}:`, err?.message || err);
+        }
+      }
 
+      // 2) Processa cards novos em pronto_revisao
+      for (const summary of readyItems) {
+        const objectId = summary.objectId;
         const existing = cardStore.getByObjectId(objectId);
+
+        // Reconcilia caso o envio no WhatsApp tenha ocorrido mas o PATCH anterior no Anytype falhou
+        if (existing && existing.status === "awaiting_approval" && existing.whatsappMsgId) {
+          const ok = await patchCardStatus(objectId, statusKeys.awaiting, {
+            whatsappMsgId: existing.whatsappMsgId,
+            existingLog: summary.agentLog,
+            logEntry: `reconciliado status aguardando_aprovacao (issue #${existing.issueNumber}, msg ${existing.whatsappMsgId})`,
+            updateLog: Boolean(summary.agentLog),
+          });
+          if (ok) reconciled++;
+          else skipped++;
+          continue;
+        }
         if (existing && existing.status !== "error") {
           skipped++;
           continue;
@@ -649,7 +743,17 @@ export const createDevpediaReviewBoard = ({
           : null;
 
         const messageText = formatReviewGroupMessage(card);
-        const sent = await sendGroupReply(chatId, messageText, quoted);
+        let sent;
+        try {
+          sent = await sendGroupReply(chatId, messageText, quoted);
+        } catch (err) {
+          errors++;
+          logger.warn?.(
+            `[DevpediaBoard] Excecao ao enviar consideracoes da issue #${card.issueNumber} no grupo:`,
+            err?.message || err,
+          );
+          continue;
+        }
         if (!sent?.ok || !sent?.messageId) {
           errors++;
           logger.warn?.(
@@ -688,7 +792,7 @@ export const createDevpediaReviewBoard = ({
       pollInFlight = false;
     }
 
-    return { checked, notified, skipped, errors };
+    return { checked, notified, skipped, errors, rehydrated, reconciled };
   };
 
   const handleReaction = async ({
@@ -725,7 +829,7 @@ export const createDevpediaReviewBoard = ({
     }
     actionInFlight.add(card.anytypeObjectId);
 
-    const quotedApproval = { messageId: targetMessageId, text: "" };
+    const quotedApproval = { messageId: targetMessageId, fromMe: true, text: card.toolName || "" };
     try {
       // Recarrega do store apos adquirir o lock para evitar race condition.
       const freshCard = cardStore.getByObjectId(card.anytypeObjectId);
@@ -734,12 +838,17 @@ export const createDevpediaReviewBoard = ({
       }
 
       let latestLog = "";
+      let logLoaded = false;
       if (client) {
         try {
           const obj = await client.getObject(freshCard.anytypeObjectId);
-          latestLog = parseReviewCard(obj)?.agentLog || "";
+          const parsed = parseReviewCard(obj);
+          if (parsed) {
+            latestLog = parsed.agentLog || "";
+            logLoaded = true;
+          }
         } catch {
-          latestLog = "";
+          logLoaded = false;
         }
       }
 
@@ -748,6 +857,7 @@ export const createDevpediaReviewBoard = ({
         await patchCardStatus(freshCard.anytypeObjectId, statusKeys.rejected, {
           existingLog: latestLog,
           logEntry: `rejeitada via reacao ${emoji} no WhatsApp (issue #${freshCard.issueNumber} mantida sem aprovacao)`,
+          updateLog: logLoaded,
         });
         await sendGroupReply(
           chatId,
@@ -778,6 +888,7 @@ export const createDevpediaReviewBoard = ({
       await patchCardStatus(freshCard.anytypeObjectId, statusKeys.published, {
         existingLog: latestLog,
         logEntry: `publicada via 👍 no WhatsApp (issue #${freshCard.issueNumber}, ${approval.tags.length} tag(s)${approval.radar ? `, radar:${approval.radar}` : ""})`,
+        updateLog: logLoaded,
       });
 
       const radarInfo = approval.radar ? ` · radar: *${approval.radar}*` : "";
@@ -794,12 +905,26 @@ export const createDevpediaReviewBoard = ({
 
   const start = () => {
     if (!enabled || pollTimer) return false;
+    const validApprovers = (Array.isArray(approverJids) ? approverJids : []).map(normalizeIdentity).filter(Boolean);
+    if (validApprovers.length === 0) {
+      logger.warn?.(
+        "[DevpediaBoard] Poller NAO iniciado: nenhum aprovador configurado (defina DEVPEDIA_APPROVER_JIDS para autorizar 👍/👎).",
+      );
+      return false;
+    }
+    if (approverSource === "BOT_PHONE_NUMBER") {
+      logger.warn?.(
+        "[DevpediaBoard] DEVPEDIA_APPROVER_JIDS nao definido; usando fallback BOT_PHONE_NUMBER. Se voce aprova de outro numero, configure DEVPEDIA_APPROVER_JIDS.",
+      );
+    }
     const intervalMs = Math.max(10_000, Number(anytypeConfig.pollIntervalMs) || 60_000);
     pollTimer = setIntervalFn(() => {
       void pollOnce();
     }, intervalMs);
     pollTimer?.unref?.();
-    logger.log?.(`[DevpediaBoard] Poller do Anytype ativo (tipo=${anytypeConfig.typeKey}, intervalo=${intervalMs}ms).`);
+    logger.log?.(
+      `[DevpediaBoard] Poller do Anytype ativo (tipo=${anytypeConfig.typeKey}, intervalo=${intervalMs}ms, aprovadores=${validApprovers.length}${approverSource ? `, origem=${approverSource}` : ""}).`,
+    );
     return true;
   };
 
