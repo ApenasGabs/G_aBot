@@ -113,6 +113,7 @@ export const handleSommelierMessage = async ({
   fetchFn,
   publisher = null,
   publishFlow = null,
+  onPublished = null,
 }) => {
   if (publishFlow) {
     const flowResult = await publishFlow.handleMessage({ chatId, authorId, text, reply });
@@ -120,7 +121,21 @@ export const handleSommelierMessage = async ({
   }
 
   const command = parsePublishCommand(text);
-  if (command) return handlePublishCommand({ command, authorId, reply, config, limiter, publisher, publishFlow });
+  if (command) {
+    return handlePublishCommand({
+      command,
+      chatId,
+      messageId,
+      authorId,
+      quotedText: text,
+      reply,
+      config,
+      limiter,
+      publisher,
+      publishFlow,
+      onPublished,
+    });
+  }
 
   const links = extractSommelierLinks(text);
   if (links.length === 0) return { handled: false, reason: "no_links" };
@@ -151,7 +166,19 @@ export const handleSommelierMessage = async ({
 };
 
 /** `!publicar <link GitHub | dono/repo>`: envia a ferramenta ao devpedia sem depender do veredito. */
-const handlePublishCommand = async ({ command, authorId, reply, config, limiter, publisher, publishFlow = null }) => {
+const handlePublishCommand = async ({
+  command,
+  chatId,
+  messageId,
+  authorId,
+  quotedText = "",
+  reply,
+  config,
+  limiter,
+  publisher,
+  publishFlow = null,
+  onPublished = null,
+}) => {
   if (!publisher?.enabled) {
     await reply("📚 A publicação no devpedia não está ativada neste bot.");
     return { handled: true, reason: "publish_disabled" };
@@ -168,7 +195,15 @@ const handlePublishCommand = async ({ command, authorId, reply, config, limiter,
   const suggestedBy = publishFlow?.getGithubLogin?.(authorId) || null;
   const published = [];
   for (const target of command.targets) {
-    published.push(await publisher.publish({ repoUrl: target.url, suggestedBy }));
+    const item = await publisher.publish({ repoUrl: target.url, suggestedBy });
+    published.push(item);
+    if (typeof onPublished === "function" && (item.status === "created" || item.status === "exists") && item.number) {
+      try {
+        await onPublished(item, { chatId, messageId, requesterJid: authorId, quotedText });
+      } catch {
+        // registro auxiliar de contexto: nao bloqueia a resposta
+      }
+    }
   }
   const invalid = command.invalid.map((input) => ({ status: "invalid", input }));
   await reply(buildPublishReply({ published: [...published, ...invalid] }));

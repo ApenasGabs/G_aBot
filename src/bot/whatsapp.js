@@ -255,6 +255,8 @@ export async function initWhatsappBot({
   logsUsersDir,
   devpediaPublisher = null,
   devpediaFlow = null,
+  onDevpediaPublished = null,
+  onSommelierReaction = null,
   createSocket = makeWASocket,
   fetchVersion = null,
   fetchWaWebVersion = fetchLatestWaWebVersion,
@@ -292,6 +294,7 @@ export async function initWhatsappBot({
     max: SOMMELIER_CONFIG.rateLimitMax,
     windowMs: SOMMELIER_CONFIG.rateLimitWindowMs,
   });
+  let sommelierGroupId = SOMMELIER_CONFIG.groupId || "";
   let ready = false;
   let loggedOut = false;
   let paused = false;
@@ -332,6 +335,7 @@ export async function initWhatsappBot({
         sock.ev.removeAllListeners("connection.update");
         sock.ev.removeAllListeners("creds.update");
         sock.ev.removeAllListeners("messages.upsert");
+        sock.ev.removeAllListeners("messages.reaction");
       }
     } catch (err) {
       connLog(`Aviso ao remover listeners do socket antigo: ${err?.message || err}`);
@@ -681,6 +685,50 @@ export async function initWhatsappBot({
       }
     });
 
+    const getSelfJids = () => [connectedJid, sock.user?.id, sock.user?.lid].filter(Boolean);
+
+    const resolveParticipantAlt = async (participant, participantAlt) => {
+      if (participantAlt) return participantAlt;
+      if (typeof participant === "string" && participant.endsWith("@lid")) {
+        const resolver = sock.signalRepository?.lidMapping?.getPNForLID;
+        if (typeof resolver === "function") {
+          try {
+            return (await resolver.call(sock.signalRepository.lidMapping, participant)) || "";
+          } catch {
+            return "";
+          }
+        }
+      }
+      return "";
+    };
+
+    sock.ev.on("messages.reaction", async (reactions) => {
+      if (disposed || myEpoch !== connectionEpoch || client !== sock) return;
+      if (!ready || typeof onSommelierReaction !== "function" || !Array.isArray(reactions)) return;
+      for (const item of reactions) {
+        if (disposed || myEpoch !== connectionEpoch || client !== sock) break;
+        const targetKey = item?.key;
+        const reaction = item?.reaction;
+        const chatId = targetKey?.remoteJid || reaction?.key?.remoteJid || "";
+        const targetMessageId = targetKey?.id || "";
+        if (!chatId || !targetMessageId) continue;
+        const participant = reaction?.key?.participant || "";
+        const participantAlt = await resolveParticipantAlt(participant, reaction?.key?.participantAlt || "");
+        void Promise.resolve(
+          onSommelierReaction({
+            chatId,
+            targetMessageId,
+            emoji: reaction?.text || "",
+            participant,
+            participantAlt,
+            remoteJid: reaction?.key?.remoteJid || chatId,
+            fromMe: Boolean(reaction?.key?.fromMe),
+            selfJids: getSelfJids(),
+          }),
+        ).catch((err) => console.warn("[Sommelier] Falha ao tratar reacao:", err?.message || err));
+      }
+    });
+
     sock.ev.on("messages.upsert", async ({ messages, type }) => {
       if (disposed || myEpoch !== connectionEpoch || client !== sock) return;
       if (!ready) return;
@@ -688,6 +736,29 @@ export async function initWhatsappBot({
 
       for (const msg of messages) {
         if (disposed || myEpoch !== connectionEpoch || client !== sock) break;
+
+        if (msg.message?.reactionMessage?.key?.id && typeof onSommelierReaction === "function") {
+          const reactionMsg = msg.message.reactionMessage;
+          const reactionChatId = reactionMsg.key?.remoteJid || msg.key?.remoteJid || "";
+          if (reactionChatId) {
+            const participant = msg.key?.participant || "";
+            const participantAlt = await resolveParticipantAlt(participant, msg.key?.participantAlt || "");
+            void Promise.resolve(
+              onSommelierReaction({
+                chatId: reactionChatId,
+                targetMessageId: reactionMsg.key.id,
+                emoji: reactionMsg.text || "",
+                participant,
+                participantAlt,
+                remoteJid: msg.key?.remoteJid || reactionChatId,
+                fromMe: Boolean(msg.key?.fromMe),
+                selfJids: getSelfJids(),
+              }),
+            ).catch((err) => console.warn("[Sommelier] Falha ao tratar reactionMessage:", err?.message || err));
+          }
+          continue;
+        }
+
         if (msg.key?.fromMe) continue;
 
         const chatId = msg.key?.remoteJid ?? "";
@@ -859,6 +930,7 @@ export async function initWhatsappBot({
 
           // Grupo "Sommelier de ferramentas": repassa links ao tool-sommelier e nao entra no fluxo de ofertas
           if (isGroup && isSommelierGroup({ chatId, groupName }, SOMMELIER_CONFIG)) {
+            sommelierGroupId = chatId;
             const quotedMsg = msg;
             void handleSommelierMessage({
               chatId,
@@ -875,6 +947,7 @@ export async function initWhatsappBot({
               limiter: sommelierLimiter,
               publisher: devpediaPublisher,
               publishFlow: devpediaFlow,
+              onPublished: onDevpediaPublished,
             }).catch((err) => console.warn("[Sommelier] Falha ao tratar mensagem:", err?.message || err));
             continue;
           }
@@ -1323,14 +1396,39 @@ export async function initWhatsappBot({
       const options = quoted?.messageId
         ? {
             quoted: {
-              key: { remoteJid: jid, id: quoted.messageId, participant: quoted.participant || undefined, fromMe: false },
+              key: {
+                remoteJid: jid,
+                id: quoted.messageId,
+                participant: quoted.fromMe ? undefined : quoted.participant || undefined,
+                fromMe: Boolean(quoted.fromMe),
+              },
               message: { conversation: quoted.text || "" },
             },
           }
         : undefined;
       const content = opts?.mentions?.length ? { text, mentions: opts.mentions } : { text };
-      await client.sendMessage(jid, content, options);
-      return { ok: true, to: jid };
+      const sent = await client.sendMessage(jid, content, options);
+      return { ok: true, to: jid, messageId: sent?.key?.id || null };
+    },
+    getSommelierGroupId: async () => {
+      if (sommelierGroupId) return sommelierGroupId;
+      if (SOMMELIER_CONFIG.groupId) {
+        sommelierGroupId = SOMMELIER_CONFIG.groupId;
+        return sommelierGroupId;
+      }
+      if (!client || !ready || typeof client.groupFetchAllParticipating !== "function") return "";
+      try {
+        const groups = await client.groupFetchAllParticipating();
+        for (const [jid, meta] of Object.entries(groups || {})) {
+          if (isSommelierGroup({ chatId: jid, groupName: meta?.subject || "" }, SOMMELIER_CONFIG)) {
+            sommelierGroupId = jid;
+            return sommelierGroupId;
+          }
+        }
+      } catch {
+        // melhor esforco: tentara novamente no proximo ciclo
+      }
+      return "";
     },
     sendDirectMessage: async (targetJid, text) => {
       if (!client || !ready) {

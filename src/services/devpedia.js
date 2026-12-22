@@ -11,6 +11,9 @@ import { readFileSync } from "node:fs";
  */
 
 export const TOOL_LABEL = "ferramenta";
+export const APPROVED_LABEL = "aprovado";
+export const CURADORIA_MARKER = "<!-- devpedia:curadoria -->";
+export const VALID_RADAR_RINGS = new Set(["adotar", "testar", "avaliar", "evitar"]);
 export const DEFAULT_AUTO_LEVELS = ["green", "yellow"];
 export const MAX_PUBLISH_TARGETS = 3;
 const MAX_LIST_PAGES = 10;
@@ -175,6 +178,152 @@ export const inferDevpediaMetadata = ({ name = "", description = "", topics = []
     if (rx.test(haystack) && !tags.includes(tag)) tags.push(tag);
   }
   return { category, tags };
+};
+
+/** Sanitiza uma tag individual para uso seguro em checkboxes da issue publica do DevPedia. */
+export const sanitizeTag = (value) =>
+  sanitizeText(String(value || "").replace(/^\s*[-*•]\s*(?:\[[xX ]\]\s*)?/, "").replace(/`/g, ""), 40)
+    .toLowerCase()
+    .replace(/\s+/g, "-")
+    .replace(/[^a-z0-9à-ÿ_-]/gi, "")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+
+/** Sanitiza um bloco multi-linha (consideracoes da curadoria) mantendo quebras de linha sem injetar mencoes/links/HTML. */
+export const sanitizeMarkdownBlock = (value, max = 2500) => {
+  const lines = String(value || "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return "";
+      const bulletMatch = trimmed.match(/^([-*•]|\d+[.)])\s+(.+)$/);
+      if (bulletMatch) {
+        return `- ${sanitizeText(bulletMatch[2], 320)}`;
+      }
+      return sanitizeText(trimmed, 320);
+    });
+  return lines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, max);
+};
+
+export const slugifyToolName = (text) =>
+  String(text || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+
+/**
+ * Atualiza a secao `### Tags` (fazendo merge seguro das tags existentes com as novas) e,
+ * opcionalmente, preenche `### Categoria principal` se estava vazia ou `_No response_`.
+ */
+export const mergeIssueBodyFields = (body, { tags = [], category = "" } = {}) => {
+  const normalizedTags = [];
+  const seen = new Set();
+  const pushTag = (raw) => {
+    const clean = sanitizeTag(raw);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    normalizedTags.push(clean);
+  };
+
+  const rawBody = String(body || "").replace(/\r\n?/g, "\n");
+  const lines = rawBody.split("\n");
+  const sections = [];
+  let preamble = [];
+  let current = null;
+
+  for (const line of lines) {
+    const headingMatch = line.match(/^###\s+(.+?)\s*$/);
+    if (headingMatch) {
+      if (current) sections.push(current);
+      current = { heading: headingMatch[1], lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    } else {
+      preamble.push(line);
+    }
+  }
+  if (current) sections.push(current);
+
+  const tagsSection = sections.find((s) => s.heading.toLowerCase() === "tags");
+  if (tagsSection) {
+    for (const line of tagsSection.lines) {
+      const m = line.match(/^\s*-\s*\[[xX]\]\s*(.+?)\s*$/);
+      if (m?.[1]) pushTag(m[1]);
+    }
+  }
+  for (const t of Array.isArray(tags) ? tags : []) pushTag(t);
+
+  if (normalizedTags.length > 0) {
+    const checkboxes = normalizedTags.map((t) => `- [x] ${t}`);
+    if (tagsSection) {
+      tagsSection.lines = ["", ...checkboxes, ""];
+    } else {
+      sections.push({ heading: "Tags", lines: ["", ...checkboxes, ""] });
+    }
+  }
+
+  const cleanCategory = sanitizeText(category, 80);
+  let effectiveCategory = "";
+  const catSection = sections.find((s) => s.heading.toLowerCase() === "categoria principal");
+  if (catSection) {
+    const currentVal = catSection.lines.join("\n").trim();
+    if ((!currentVal || currentVal === NO_RESPONSE) && cleanCategory) {
+      catSection.lines = ["", cleanCategory, ""];
+      effectiveCategory = cleanCategory;
+    } else if (currentVal && currentVal !== NO_RESPONSE) {
+      effectiveCategory = currentVal;
+    }
+  } else if (cleanCategory) {
+    sections.push({ heading: "Categoria principal", lines: ["", cleanCategory, ""] });
+    effectiveCategory = cleanCategory;
+  }
+
+  const parts = [];
+  const preambleText = preamble.join("\n").trim();
+  if (preambleText) parts.push(preambleText);
+  for (const section of sections) {
+    const content = section.lines.join("\n").trim();
+    parts.push(`### ${section.heading}\n\n${content || NO_RESPONSE}`);
+  }
+
+  return {
+    body: parts.join("\n\n"),
+    tags: normalizedTags,
+    category: effectiveCategory,
+  };
+};
+
+/** Monta comentario idempotente de curadoria (tags + consideracoes) para a issue do DevPedia. */
+export const buildCuradoriaComment = ({ tags = [], category = "", radar = "", considerations = "" } = {}) => {
+  const cleanTags = [...new Set((Array.isArray(tags) ? tags : []).map(sanitizeTag).filter(Boolean))];
+  const cleanCategory = sanitizeText(category, 80);
+  const cleanRadar = VALID_RADAR_RINGS.has(String(radar || "").trim().toLowerCase())
+    ? String(radar).trim().toLowerCase()
+    : "";
+  const cleanNotes = sanitizeMarkdownBlock(considerations);
+
+  const blocks = [CURADORIA_MARKER, "### 🍷 Curadoria aprovada (Anytype → DevPedia)"];
+  if (cleanTags.length > 0) {
+    blocks.push(`**Tags aplicadas:** ${cleanTags.map((t) => `\`${t}\``).join(" · ")}`);
+  }
+  if (cleanCategory) {
+    blocks.push(`**Categoria:** ${cleanCategory}`);
+  }
+  if (cleanRadar) {
+    blocks.push(`**Radar:** \`radar:${cleanRadar}\``);
+  }
+  if (cleanNotes) {
+    blocks.push(`#### Considerações\n\n${cleanNotes}`);
+  }
+  return blocks.join("\n\n");
 };
 
 /** Monta titulo/corpo/labels no mesmo formato que o Issue Form gera (lido por scripts/lib/parseIssue.mjs). */
@@ -501,7 +650,99 @@ export const createDevpediaPublisher = ({ config, fetchFn = fetch, logger = cons
     return task;
   };
 
-  return { enabled, authMode, publish };
+  const siteUrl = String(config?.siteUrl || "https://devpedia-pi.vercel.app").replace(/\/+$/, "");
+
+  const approveAndEnrich = async ({ issueNumber, tags = [], category = "", radar = "", considerations = "" }) => {
+    if (!enabled) return { status: "disabled" };
+    const num = Number(issueNumber);
+    if (!Number.isInteger(num) || num <= 0) {
+      return { status: "invalid", error: "Número de issue inválido." };
+    }
+    try {
+      const issue = await github(`/repos/${config.repo}/issues/${num}`);
+      if (issue?.pull_request) {
+        return { status: "failed", issueNumber: num, error: `Número #${num} pertence a um Pull Request, não a uma issue.` };
+      }
+      if (issue?.state && issue.state !== "open") {
+        return { status: "failed", issueNumber: num, error: `Issue #${num} não está aberta (estado: ${issue.state}).` };
+      }
+
+      const merged = mergeIssueBodyFields(issue?.body || "", { tags, category });
+      if (merged.body !== String(issue?.body || "").replace(/\r\n?/g, "\n").trim()) {
+        await github(`/repos/${config.repo}/issues/${num}`, {
+          method: "PATCH",
+          body: JSON.stringify({ body: merged.body }),
+        });
+      }
+
+      const validRadar = VALID_RADAR_RINGS.has(String(radar || "").trim().toLowerCase())
+        ? String(radar).trim().toLowerCase()
+        : "";
+      const commentBody = buildCuradoriaComment({
+        tags: merged.tags,
+        category: merged.category,
+        radar: validRadar,
+        considerations,
+      });
+      if (merged.tags.length > 0 || String(considerations || "").trim()) {
+        let existing = null;
+        for (let page = 1; page <= 5; page++) {
+          const comments = await github(`/repos/${config.repo}/issues/${num}/comments?per_page=100&page=${page}`);
+          if (!Array.isArray(comments) || comments.length === 0) break;
+          existing = comments.find((c) => typeof c?.body === "string" && c.body.includes(CURADORIA_MARKER)) || null;
+          if (existing || comments.length < 100) break;
+        }
+        if (existing?.id) {
+          await github(`/repos/${config.repo}/issues/comments/${existing.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ body: commentBody }),
+          });
+        } else {
+          await github(`/repos/${config.repo}/issues/${num}/comments`, {
+            method: "POST",
+            body: JSON.stringify({ body: commentBody }),
+          });
+        }
+      }
+
+      const existingLabelNames = new Set(
+        (Array.isArray(issue?.labels) ? issue.labels : [])
+          .map((l) => (typeof l === "string" ? l : l?.name))
+          .filter(Boolean)
+          .map((name) => String(name).toLowerCase()),
+      );
+      const labelsToAdd = [];
+      if (!existingLabelNames.has(TOOL_LABEL)) labelsToAdd.push(TOOL_LABEL);
+      labelsToAdd.push(APPROVED_LABEL);
+      if (validRadar) labelsToAdd.push(`radar:${validRadar}`);
+      await github(`/repos/${config.repo}/issues/${num}/labels`, {
+        method: "POST",
+        body: JSON.stringify({ labels: labelsToAdd }),
+      });
+
+      const name = String(issue?.title || `#${num}`).trim();
+      const slug = slugifyToolName(name) || String(num);
+      logger.log?.(`[Devpedia] Issue #${num} aprovada e enriquecida (${merged.tags.length} tags, ${authMode})`);
+      return {
+        status: "approved",
+        issueNumber: num,
+        name,
+        slug,
+        issueUrl: issue?.html_url || `https://github.com/${config.repo}/issues/${num}`,
+        devpediaUrl: `${siteUrl}/#/ferramenta/${slug}`,
+        tags: merged.tags,
+        radar: validRadar,
+      };
+    } catch (err) {
+      return {
+        status: "failed",
+        issueNumber: num,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
+  return { enabled, authMode, publish, approveAndEnrich };
 };
 
 /** Extrai ferramentas candidatas a publicacao de um payload `done` do tool-sommelier. */
@@ -758,6 +999,21 @@ export const createPublishPromptFlow = ({
       return pending.has(keyOf(chatId, jid));
     },
   };
+};
+
+/**
+ * Publica diretamente todas as ferramentas validas de um job `done` como issues pendentes
+ * (`label: ferramenta`, sem `aprovado`) no DevPedia, sem perguntar sim/nao no grupo.
+ */
+export const publishDirectFromEvaluation = async (payload, publisher, { suggestedBy = null } = {}) => {
+  const empty = { published: [], skipped: [] };
+  if (!publisher?.enabled || payload?.status !== "done") return empty;
+  const candidates = extractPublishCandidates(payload);
+  const published = [];
+  for (const tool of candidates) {
+    published.push(await publisher.publish({ ...tool, suggestedBy }));
+  }
+  return { published, skipped: [] };
 };
 
 /**

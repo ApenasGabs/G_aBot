@@ -112,6 +112,39 @@ export function setupDatabase(db) {
       github_login TEXT NOT NULL,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS devpedia_issue_messages (
+      issue_number INTEGER PRIMARY KEY,
+      chat_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      requester_jid TEXT,
+      quoted_text TEXT,
+      tool_name TEXT,
+      issue_url TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS devpedia_review_cards (
+      anytype_object_id TEXT PRIMARY KEY,
+      issue_number INTEGER NOT NULL,
+      tool_name TEXT,
+      issue_url TEXT,
+      status TEXT NOT NULL DEFAULT 'awaiting_approval',
+      whatsapp_chat_id TEXT,
+      whatsapp_msg_id TEXT,
+      tags_json TEXT,
+      category TEXT,
+      radar TEXT,
+      considerations TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_devpedia_review_cards_msg
+    ON devpedia_review_cards(whatsapp_chat_id, whatsapp_msg_id);
+
+    CREATE INDEX IF NOT EXISTS idx_devpedia_review_cards_issue
+    ON devpedia_review_cards(issue_number);
   `);
 
   const userColumns = db.prepare("PRAGMA table_info(users)").all();

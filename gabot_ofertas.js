@@ -1,15 +1,30 @@
 import Database from "better-sqlite3";
 import { mkdir } from "node:fs/promises";
 import { initWhatsappBot } from "./src/bot/whatsapp.js";
-import { BACKUP_CONFIG, BOT_CONFIG, DEVPEDIA_CONFIG, PATHS, SOMMELIER_CONFIG, SUPABASE_CONFIG } from "./src/config.js";
+import {
+  BACKUP_CONFIG,
+  BOT_CONFIG,
+  DEVPEDIA_ANYTYPE_CONFIG,
+  DEVPEDIA_CONFIG,
+  PATHS,
+  SOMMELIER_CONFIG,
+  SUPABASE_CONFIG,
+} from "./src/config.js";
 import { createRepo } from "./src/db/repo.js";
 import { setupDatabase } from "./src/db/schema.js";
 import { getAIConfig, isAIEnabled } from "./src/services/aiCouponParser.js";
 import {
+  buildPublishReply,
   createDevpediaPublisher,
   createGithubUserStore,
   createPublishPromptFlow,
+  publishDirectFromEvaluation,
 } from "./src/services/devpedia.js";
+import {
+  createDevpediaReviewBoard,
+  createIssueMessageStore,
+  createReviewCardStore,
+} from "./src/services/devpediaReviewBoard.js";
 import { startBackupScheduler } from "./src/services/backupService.js";
 import { startHealthAndAdminServer } from "./src/services/healthServer.js";
 import { getPendingQr } from "./src/services/qrState.js";
@@ -23,6 +38,7 @@ let wppClient = null;
 let botRepo = null;
 let botDb = null;
 let healthHttpServer = null;
+let devpediaReviewBoard = null;
 
 /**
  * Envia notificacao de erro critico ao grupo admin via WhatsApp
@@ -108,12 +124,29 @@ async function main() {
   setupDatabase(db);
   botDb = db;
 
-  // Instancia unica: fluxo interativo de confirmacao e comando !publicar compartilham cache e store @github.
+  // Instancia unica: publicacao direta, comando !publicar, comando !github e curadoria Anytype compartilham cache/stores.
   const devpediaPublisher = createDevpediaPublisher({ config: DEVPEDIA_CONFIG });
   const githubUserStore = createGithubUserStore(db);
+  const issueMessageStore = createIssueMessageStore(db);
+  const reviewCardStore = createReviewCardStore(db);
   const devpediaFlow = createPublishPromptFlow({
     publisher: devpediaPublisher,
     userStore: githubUserStore,
+  });
+  devpediaReviewBoard = createDevpediaReviewBoard({
+    anytypeConfig: DEVPEDIA_ANYTYPE_CONFIG,
+    publisher: devpediaPublisher,
+    cardStore: reviewCardStore,
+    issueMsgStore: issueMessageStore,
+    approverJids: DEVPEDIA_CONFIG.approverJids,
+    approverSource: DEVPEDIA_CONFIG.approverSource,
+    resolveGroupId: async () => (wppClient?.getSommelierGroupId ? wppClient.getSommelierGroupId() : SOMMELIER_CONFIG.groupId || ""),
+    sendGroupReply: async (chatId, text, quoted, opts) => {
+      if (!wppClient?.sendGroupReply) {
+        return { ok: false, error: "Bot WhatsApp ainda inicializando." };
+      }
+      return wppClient.sendGroupReply(chatId, text, quoted, opts);
+    },
   });
 
   if (BOT_CONFIG.healthPort > 0) {
@@ -180,6 +213,28 @@ async function main() {
       sommelierConfig: SOMMELIER_CONFIG,
       onSommelierResult: async (payload, { chatId, quoted }) => {
         const requesterJid = quoted?.participant || payload?.metadata?.requester || "";
+        if (DEVPEDIA_CONFIG.directPublish) {
+          const suggestedBy = githubUserStore.get(requesterJid);
+          const { published, skipped } = await publishDirectFromEvaluation(payload, devpediaPublisher, { suggestedBy });
+          for (const item of published) {
+            if ((item.status === "created" || item.status === "exists") && item.number && quoted?.messageId) {
+              issueMessageStore.save({
+                issueNumber: item.number,
+                chatId,
+                messageId: quoted.messageId,
+                requesterJid,
+                quotedText: quoted.text || "",
+                toolName: item.name || "",
+                issueUrl: item.url || "",
+              });
+            }
+          }
+          const replyText = buildPublishReply({ published, skipped });
+          if (replyText && wppClient?.sendGroupReply) {
+            await wppClient.sendGroupReply(chatId, replyText, quoted);
+          }
+          return;
+        }
         const prompt = devpediaFlow.offerFromEvaluation(payload, { chatId, requesterJid });
         if (prompt && wppClient?.sendGroupReply) {
           await wppClient.sendGroupReply(chatId, prompt.text, quoted, { mentions: prompt.mentions });
@@ -237,10 +292,26 @@ async function main() {
     logsUsersDir: PATHS.logsUsersDir,
     devpediaPublisher,
     devpediaFlow,
+    onDevpediaPublished: (item, { chatId, messageId, requesterJid, quotedText }) => {
+      issueMessageStore.save({
+        issueNumber: item.number,
+        chatId,
+        messageId,
+        requesterJid,
+        quotedText,
+        toolName: item.name || "",
+        issueUrl: item.url || "",
+      });
+    },
+    onSommelierReaction: (reactionEvent) => devpediaReviewBoard?.handleReaction(reactionEvent),
     onControllerReady: (controller) => {
       wppClient = controller;
     },
   });
+
+  if (devpediaReviewBoard?.enabled) {
+    devpediaReviewBoard.start();
+  }
 }
 
 // Handlers para encerramento gracioso (com timeout para não travar PM2)
@@ -256,6 +327,7 @@ const gracefulShutdown = async (signal) => {
   forceExit.unref(); // Não impede o event loop de fechar
 
   try {
+    if (devpediaReviewBoard) devpediaReviewBoard.stop();
     if (healthHttpServer) await healthHttpServer.close();
     if (botRepo) await flushAllPending(botRepo);
     await notifyShutdown();
