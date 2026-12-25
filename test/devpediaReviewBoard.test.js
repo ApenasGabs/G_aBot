@@ -919,3 +919,46 @@ test("initWhatsappBot resolve @lid via lidMapping.getPNForLID, repassa fromMe em
   assert.ok(removed.includes("messages.reaction"));
   db.close();
 });
+
+test("preserva todas as tags (>25) no parse e na mensagem do grupo sem truncar tags nem rodape", () => {
+  const allFiftyTags = Array.from({ length: 50 }, (_, i) => `tag-${String(i + 1).padStart(2, "0")}`);
+  const firstThirty = allFiftyTags.slice(0, 30);
+  const lastTwenty = allFiftyTags.slice(30);
+
+  // parseTagsList via CSV e array nao corta em 25
+  assert.deepEqual(parseTagsList(allFiftyTags.join(", ")), allFiftyTags);
+  assert.deepEqual(parseTagsList(allFiftyTags), allFiftyTags);
+
+  // parseTagsFromMarkdownSection nao corta em 25
+  const mdBullets = allFiftyTags.map((t) => `- \`${t}\` — evidencia da ${t}`).join("\n");
+  assert.deepEqual(parseTagsFromMarkdownSection(mdBullets), allFiftyTags);
+
+  // parseReviewCard preserva todas as 50 tags combinadas (prop + body) sem duplicar
+  const card = parseReviewCard({
+    id: "obj-32-echo",
+    name: "Echo",
+    properties: [
+      { key: "review_status", select: { key: "pronto_revisao" } },
+      { key: "github_issue", url: "https://github.com/ApenasGabs/devpedia/issues/32" },
+      { key: "devpedia_tags", text: firstThirty.join(", ") },
+    ],
+    markdown: [
+      "## Considerações",
+      "A".repeat(3200),
+      "",
+      "## Tags sugeridas",
+      ...lastTwenty.map((t) => `- \`${t}\` — aresta de grafo`),
+    ].join("\n"),
+  });
+
+  assert.equal(card.tags.length, 50);
+  assert.deepEqual(card.tags, allFiftyTags);
+
+  // formatReviewGroupMessage exibe todas as 50 tags, preserva rodape e respeita o limite total
+  const msg = formatReviewGroupMessage(card);
+  for (const tag of allFiftyTags) {
+    assert.ok(msg.includes(`\`${tag}\``), `Faltou a tag ${tag} na mensagem do grupo`);
+  }
+  assert.match(msg, /Reaja com \*👍\* nesta mensagem para publicar no DevPedia/);
+  assert.ok(msg.length <= 3800, `Mensagem excedeu limite: ${msg.length}`);
+});
