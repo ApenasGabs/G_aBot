@@ -17,7 +17,6 @@ const APPROVE_EMOJIS = new Set(["👍", "👍🏻", "👍🏼", "👍🏽", "�
 const REJECT_EMOJIS = new Set(["👎", "👎🏻", "👎🏼", "👎🏽", "👎🏾", "👎🏿", "❌"]);
 const MAX_GROUP_MESSAGE_CHARS = 3800;
 const MAX_CONSIDERATIONS_IN_GROUP = 2200;
-const MAX_TAGS = 25;
 
 const formatDateIso = (now = () => Date.now()) => new Date(now()).toISOString().slice(0, 10);
 
@@ -107,7 +106,6 @@ export const parseTagsFromMarkdownSection = (sectionText) => {
     const backtick = content.match(/^`([^`]+)`/);
     if (backtick?.[1]) {
       add(backtick[1]);
-      if (out.length >= MAX_TAGS) break;
       continue;
     }
 
@@ -115,7 +113,6 @@ export const parseTagsFromMarkdownSection = (sectionText) => {
     const bold = content.match(/^\*\*([^*]+)\*\*/);
     if (bold?.[1]) {
       add(bold[1]);
-      if (out.length >= MAX_TAGS) break;
       continue;
     }
 
@@ -123,7 +120,6 @@ export const parseTagsFromMarkdownSection = (sectionText) => {
     const labeled = content.match(/^([a-z0-9à-ÿ_-]{2,40})(?:\s*(?:[:—–]|\s-\s)\s*.*)?$/i);
     if (labeled?.[1]) {
       add(labeled[1]);
-      if (out.length >= MAX_TAGS) break;
       continue;
     }
   }
@@ -144,7 +140,6 @@ export const parseTagsList = (raw) => {
   if (Array.isArray(raw)) {
     for (const item of raw) {
       add(item);
-      if (out.length >= MAX_TAGS) break;
     }
     return out;
   }
@@ -155,16 +150,12 @@ export const parseTagsList = (raw) => {
     if (/^[-*•]\s*/.test(trimmed)) {
       for (const tag of parseTagsFromMarkdownSection(trimmed)) {
         add(tag);
-        if (out.length >= MAX_TAGS) break;
       }
-      if (out.length >= MAX_TAGS) break;
       continue;
     }
     for (const part of trimmed.split(/[,;]/)) {
       add(part);
-      if (out.length >= MAX_TAGS) break;
     }
-    if (out.length >= MAX_TAGS) break;
   }
   return out;
 };
@@ -253,7 +244,7 @@ export const parseReviewCard = (anytypeObject) => {
   const tagsFromProp = parseTagsList(tagsProp?.text || "");
   const tagsSection = extractMarkdownSection(markdown, ["tags sugeridas", "tags"]);
   const tagsFromBody = tagsSection ? parseTagsFromMarkdownSection(tagsSection) : [];
-  const tags = [...new Set([...tagsFromProp, ...tagsFromBody])].slice(0, MAX_TAGS);
+  const tags = [...new Set([...tagsFromProp, ...tagsFromBody])];
 
   const rawRadar = String(radarProp?.select?.key || radarProp?.select?.name || "")
     .trim()
@@ -280,33 +271,38 @@ export const parseReviewCard = (anytypeObject) => {
 
 /** Formata a mensagem de curadoria enviada no grupo "Sommelier de ferramentas". */
 export const formatReviewGroupMessage = (card) => {
-  const lines = [`🍷 *Curadoria DevPedia — ${card.name}*`];
+  const headerLines = [`🍷 *Curadoria DevPedia — ${card.name}*`];
   if (card.issueNumber) {
-    lines.push(card.issueUrl ? `🔗 Issue #${card.issueNumber}: ${card.issueUrl}` : `🔗 Issue #${card.issueNumber}`);
+    headerLines.push(card.issueUrl ? `🔗 Issue #${card.issueNumber}: ${card.issueUrl}` : `🔗 Issue #${card.issueNumber}`);
   } else if (card.issueUrl) {
-    lines.push(`🔗 ${card.issueUrl}`);
+    headerLines.push(`🔗 ${card.issueUrl}`);
   }
 
   if (Array.isArray(card.tags) && card.tags.length > 0) {
-    lines.push(`🏷️ *Tags sugeridas:* ${card.tags.map((t) => `\`${t}\``).join(", ")}`);
+    headerLines.push(`🏷️ *Tags sugeridas:* ${card.tags.map((t) => `\`${t}\``).join(", ")}`);
   } else {
-    lines.push("🏷️ *Tags sugeridas:* _nenhuma nova tag sugerida_");
+    headerLines.push("🏷️ *Tags sugeridas:* _nenhuma nova tag sugerida_");
   }
 
-  if (card.category) lines.push(`📂 *Categoria:* ${card.category}`);
-  if (card.radar) lines.push(`📡 *Radar sugerido:* ${card.radar}`);
+  if (card.category) headerLines.push(`📂 *Categoria:* ${card.category}`);
+  if (card.radar) headerLines.push(`📡 *Radar sugerido:* ${card.radar}`);
 
+  const headerText = headerLines.join("\n");
+  const footerBlock = "\n\n👉 Reaja com *👍* nesta mensagem para publicar no DevPedia (ou *👎* para rejeitar).";
   const notes = String(card.considerations || "").trim();
-  if (notes) {
-    const clipped =
-      notes.length > MAX_CONSIDERATIONS_IN_GROUP
-        ? `${notes.slice(0, MAX_CONSIDERATIONS_IN_GROUP - 1).trim()}…`
-        : notes;
-    lines.push("", "📝 *Considerações:*", clipped);
-  }
+  if (!notes) return `${headerText}${footerBlock}`;
 
-  lines.push("", "👉 Reaja com *👍* nesta mensagem para publicar no DevPedia (ou *👎* para rejeitar).");
-  return lines.join("\n").slice(0, MAX_GROUP_MESSAGE_CHARS);
+  const notesHeader = "\n\n📝 *Considerações:*\n";
+  const remainingForNotes = MAX_GROUP_MESSAGE_CHARS - headerText.length - notesHeader.length - footerBlock.length;
+  const notesBudget = Math.min(MAX_CONSIDERATIONS_IN_GROUP, remainingForNotes);
+  if (notesBudget < 2) return `${headerText}${footerBlock}`;
+
+  const clipped =
+    notes.length > notesBudget
+      ? `${notes.slice(0, notesBudget - 1).trim()}…`
+      : notes;
+
+  return `${headerText}${notesHeader}${clipped}${footerBlock}`;
 };
 
 /** Persiste o vinculo issue_number -> mensagem original do grupo para citar no retorno das consideracoes. */

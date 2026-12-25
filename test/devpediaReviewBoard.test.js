@@ -919,3 +919,62 @@ test("initWhatsappBot resolve @lid via lidMapping.getPNForLID, repassa fromMe em
   assert.ok(removed.includes("messages.reaction"));
   db.close();
 });
+
+test("preserva todas as tags (>25) no parse e na mensagem do grupo sem truncar tags nem rodape", () => {
+  const allFiftyTags = Array.from({ length: 50 }, (_, i) => `integracao-grafo-aresta-${String(i + 1).padStart(2, "0")}`);
+  const firstThirty = allFiftyTags.slice(0, 30);
+  // Inclui 2 tags sobrepostas (29 e 30) para validar deduplicacao real entre propriedade e markdown
+  const bodyTagsWithOverlap = allFiftyTags.slice(28);
+
+  // parseTagsList via CSV e array nao corta em 25
+  assert.deepEqual(parseTagsList(allFiftyTags.join(", ")), allFiftyTags);
+  assert.deepEqual(parseTagsList(allFiftyTags), allFiftyTags);
+
+  // parseTagsFromMarkdownSection nao corta em 25
+  const mdBullets = allFiftyTags.map((t) => `- \`${t}\` — evidencia da ${t}`).join("\n");
+  assert.deepEqual(parseTagsFromMarkdownSection(mdBullets), allFiftyTags);
+
+  // parseReviewCard preserva todas as 50 tags combinadas (prop + body) deduplicando sobreposicoes
+  const card = parseReviewCard({
+    id: "obj-32-echo",
+    name: "Echo",
+    properties: [
+      { key: "review_status", select: { key: "pronto_revisao" } },
+      { key: "github_issue", url: "https://github.com/ApenasGabs/devpedia/issues/32" },
+      { key: "devpedia_tags", text: firstThirty.join(", ") },
+    ],
+    markdown: [
+      "## Considerações",
+      "A".repeat(3200),
+      "",
+      "## Tags sugeridas",
+      ...bodyTagsWithOverlap.map((t) => `- \`${t}\` — aresta de grafo`),
+    ].join("\n"),
+  });
+
+  assert.equal(card.tags.length, 50);
+  assert.deepEqual(card.tags, allFiftyTags);
+
+  // formatReviewGroupMessage com tags realistas (>1500 chars) reduz dinamicamente considerations (<2200),
+  // preserva todas as 50 tags e o rodape de reacao dentro de 3800 chars
+  const msg = formatReviewGroupMessage(card);
+  for (const tag of allFiftyTags) {
+    assert.ok(msg.includes(`\`${tag}\``), `Faltou a tag ${tag} na mensagem do grupo`);
+  }
+  assert.match(msg, /📝 \*Considerações:\*\nA+…\n\n👉 Reaja com \*👍\* nesta mensagem para publicar no DevPedia/);
+  assert.ok(msg.length <= 3800, `Mensagem excedeu limite: ${msg.length}`);
+  const notesMatch = msg.match(/📝 \*Considerações:\*\n(A+…)/);
+  assert.ok(notesMatch && notesMatch[1].length < 2200, "Orcamento dinamico de considerations deveria ser menor que 2200");
+
+  // Fallback notesBudget < 2: quando tags quase esgotam 3800 chars, omite consideracoes e preserva tags + rodape
+  const hugeTags = Array.from({ length: 130 }, (_, i) => `aresta-taxonomia-completa-${String(i + 1).padStart(3, "0")}`);
+  const hugeMsg = formatReviewGroupMessage({
+    ...card,
+    tags: hugeTags,
+    considerations: "Consideracoes que nao cabem no restante do limite.",
+  });
+  assert.ok(!hugeMsg.includes("📝 *Considerações:*"));
+  assert.ok(hugeMsg.includes(`\`${hugeTags[0]}\``));
+  assert.ok(hugeMsg.includes(`\`${hugeTags[hugeTags.length - 1]}\``));
+  assert.match(hugeMsg, /👉 Reaja com \*👍\* nesta mensagem para publicar no DevPedia/);
+});
